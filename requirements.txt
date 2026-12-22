@@ -1,0 +1,11 @@
+# Core runtime dependencies (no flash-attn; compatible with Mac MPS, Kaggle 2x T4, and Google Colab)
+torch>=2.3.0
+transformers>=4.48.0
+kvpress>=0.2.0
+accelerate>=0.34.0
+datasets>=3.0.0
+numpy>=1.26.0
+matplotlib>=3.8.0
+sympy>=1.12
+tqdm>=4.66.0
+pytest>=8.0.0

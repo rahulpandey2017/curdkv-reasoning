@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "curdkv-reasoning"
+version = "0.1.0"
+description = "CurDKV (NeurIPS 2025) KV-cache compression and ReasoningCurDKVPress for long Chain-of-Thought reasoning on top of kvpress."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "curdkv-reasoning contributors" }]
+dependencies = [
+    "torch>=2.3.0",
+    "transformers>=4.48.0",
+    "kvpress>=0.2.0",
+    "accelerate>=0.34.0",
+    "datasets>=3.0.0",
+    "numpy>=1.26.0",
+    "matplotlib>=3.8.0",
+    "sympy>=1.12",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "nbformat>=5.10.0",
+]
+cuda = [
+    "bitsandbytes>=0.43.0; platform_system == 'Linux'",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v"

@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Math500 Long-CoT Decoding-Phase KV Compression Benchmark & Failure-Mode Probe.
+
+Evaluates ``CurDKVPress``, ``ReasoningCurDKVPress``, and ``kvpress`` baselines wrapped
+in ``kvpress.DecodingPress`` during long Chain-of-Thought (CoT) generation on Math500.
+
+Cross-platform design:
+  - Runs identically on Local Mac (Apple Silicon MPS), Kaggle (2x T4), Google Colab
+    (T4/L4/A100), and CPU.
+  - Always uses ``attn_implementation="sdpa"`` (never requires ``flash-attn``).
+  - Guards all CUDA-specific APIs (``bitsandbytes``, ``torch.cuda.Event``, CUDA memory
+    stats) behind explicit device checks.
+
+Example usage:
+  # Local Mac MPS quick probe with DeepSeek-R1-Distill-Qwen-1.5B
+  python experiments/reasoning_probe.py \
+      --model deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B \
+      --methods baseline curdkv reasoning_curdkv streaming_llm \
+      --target-sizes 256 512 \
+      --num-samples 20 --max-new-tokens 1024
+
+  # Fast offline end-to-end smoke test (no HF download required)
+  python experiments/reasoning_probe.py --tiny-mock-model --num-samples 4 \
+      --target-sizes 32 --compression-interval 16 --max-new-tokens 64
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gc
+import json
+import math
+import re
+import sys
+import time
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+from kvpress import DecodingPress, KnormPress, RandomPress, StreamingLLMPress
+from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
+
+# Allow running directly as `python experiments/reasoning_probe.py` from repo root
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.curdkv_press import CurDKVPress, ReasoningCurDKVPress  # noqa: E402
+
+try:
+    import sympy
+    from sympy.parsing.sympy_parser import (
+        implicit_multiplication_application,
+        parse_expr,
+        standard_transformations,
+    )
+
+    HAS_SYMPY = True
+except Exception:
+    HAS_SYMPY = False
+
+
+# ---------------------------------------------------------------------------
+# Cross-platform device, dtype, quantization, and timing helpers
+# ---------------------------------------------------------------------------
+
+
+def resolve_device(requested: str = "auto") -> torch.device:
+    """Select best available accelerator or honor explicit user request."""
+    req = requested.lower()
+    if req != "auto":
+        return torch.device(req)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def resolve_dtype(device: torch.device, requested: str = "auto") -> torch.dtype:
+    """Pick a safe, fast compute dtype for CUDA (T4/L4/A100), Apple MPS, or CPU."""
+    req = requested.lower()
+    mapping = {
+        "float16": torch.float16,
+        "fp16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "bf16": torch.bfloat16,
+        "float32": torch.float32,
+        "fp32": torch.float32,
+    }
+    if req != "auto":
+        if req not in mapping:
+            raise ValueError(f"Unsupported dtype={requested!r}. Choose from auto, fp16, bf16, fp32.")
+        return mapping[req]
+
+    if device.type == "cuda":
+        # Prefer bf16 on Ampere/Ada/Hopper (L4/A100), fp16 on Turing (T4)
+        if torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return torch.float16
+    if device.type == "mps":
+        return torch.float16
+    return torch.float32
+
+
+def clear_device_cache(device: torch.device) -> None:
+    """Release cached allocator memory safely on CUDA, MPS, or CPU."""
+    gc.collect()
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    elif device.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
+class DeviceProfiler:
+    """Guarded wall-clock timer & peak memory tracker for CUDA, MPS, and CPU."""
+
+    def __init__(self, device: torch.device):
+        self.device = device
+        self.elapsed_s: float = 0.0
+        self.peak_mem_mb: float = 0.0
+        self._start_time: float = 0.0
+        self._cuda_start = None
+        self._cuda_end = None
+
+    def __enter__(self) -> "DeviceProfiler":
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            self._cuda_start = torch.cuda.Event(enable_timing=True)
+            self._cuda_end = torch.cuda.Event(enable_timing=True)
+            self._cuda_start.record()
+        elif self.device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+            self._start_time = time.perf_counter()
+        else:
+            self._start_time = time.perf_counter()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.device.type == "cuda" and torch.cuda.is_available() and self._cuda_start is not None:
+            self._cuda_end.record()
+            torch.cuda.synchronize()
+            self.elapsed_s = self._cuda_start.elapsed_time(self._cuda_end) / 1000.0
+            self.peak_mem_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+        elif self.device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.synchronize()
+            self.elapsed_s = time.perf_counter() - self._start_time
+            if hasattr(torch.mps, "current_allocated_memory"):
+                self.peak_mem_mb = torch.mps.current_allocated_memory() / (1024.0 * 1024.0)
+        else:
+            self.elapsed_s = time.perf_counter() - self._start_time
+            try:
+                import psutil
+
+                self.peak_mem_mb = psutil.Process().memory_info().rss / (1024.0 * 1024.0)
+            except Exception:
+                self.peak_mem_mb = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Press builder
+# ---------------------------------------------------------------------------
+
+
+def build_press(
+    method: str,
+    *,
+    target_size: int,
+    compression_interval: int,
+    hidden_states_buffer_size: int = 0,
+    projection_dim: int = 20,
+    num_sink_tokens: int = 4,
+    prompt_anchor_tokens: int = 32,
+    recent_window_size: int = 64,
+    score_smoothing: str = "log",
+    value_weight: float = 0.6,
+    key_weight: float = 0.4,
+    recency_decay: float = 0.0005,
+    preserve_order: bool = True,
+    seed: int = 42,
+):
+    """Construct a decoding-phase press (or ``None`` for uncompressed baseline)."""
+    name = method.lower()
+    if name == "baseline":
+        return None
+
+    if name == "curdkv":
+        base = CurDKVPress(
+            projection_dim=projection_dim,
+            num_sink_tokens=num_sink_tokens,
+            leverage_type="kv_product",
+            use_random_projection=True,
+            preserve_order=preserve_order,
+            seed=seed,
+        )
+    elif name == "reasoning_curdkv":
+        base = ReasoningCurDKVPress(
+            projection_dim=projection_dim,
+            num_sink_tokens=num_sink_tokens,
+            prompt_anchor_tokens=prompt_anchor_tokens,
+            recent_window_size=recent_window_size,
+            score_smoothing=score_smoothing,  # type: ignore[arg-type]
+            value_weight=value_weight,
+            key_weight=key_weight,
+            recency_decay=recency_decay,
+            preserve_order=preserve_order,
+            seed=seed,
+        )
+    elif name == "knorm":
+        base = KnormPress()
+    elif name == "streaming_llm":
+        base = StreamingLLMPress(n_sink=num_sink_tokens)
+    elif name == "random":
+        base = RandomPress(seed=seed)
+    else:
+        raise ValueError(
+            f"Unknown method={method!r}. Choose from: baseline, curdkv, reasoning_curdkv, knorm, streaming_llm, random."
+        )
+
+    return DecodingPress(
+        base_press=base,
+        compression_interval=compression_interval,
+        target_size=target_size,
+        hidden_states_buffer_size=hidden_states_buffer_size,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Math500 dataset loading, prompt formatting, and grading
+# ---------------------------------------------------------------------------
+
+SMOKE_MATH_PROBLEMS = [
+    {
+        "unique_id": "smoke/0",
+        "problem": "Compute the sum of the first 10 positive integers: $1 + 2 + \\dots + 10$.",
+        "answer": "55",
+        "level": 1,
+        "subject": "Algebra",
+    },
+    {
+        "unique_id": "smoke/1",
+        "problem": "Solve for $x$: $3x + 7 = 22$.",
+        "answer": "5",
+        "level": 1,
+        "subject": "Algebra",
+    },
+    {
+        "unique_id": "smoke/2",
+        "problem": "What is the area of a right triangle with legs of length $6$ and $8$?",
+        "answer": "24",
+        "level": 1,
+        "subject": "Geometry",
+    },
+    {
+        "unique_id": "smoke/3",
+        "problem": "Evaluate $\\frac{3}{4} + \\frac{5}{8}$ as a reduced fraction.",
+        "answer": "\\frac{11}{8}",
+        "level": 2,
+        "subject": "Prealgebra",
+    },
+]
+
+
+def load_math500(
+    num_samples: int = 20,
+    seed: int = 42,
+    levels: list[int] | None = None,
+    use_smoke_problems: bool = False,
+) -> list[dict[str, Any]]:
+    """Load Math500 problems from HuggingFace (or built-in smoke problems)."""
+    if use_smoke_problems:
+        return SMOKE_MATH_PROBLEMS[: min(num_samples, len(SMOKE_MATH_PROBLEMS))]
+
+    from datasets import load_dataset
+
+    ds = load_dataset("HuggingFaceH4/MATH-500", split="test")
+    rows = [dict(row) for row in ds]
+    if levels:
+        level_set = set(levels)
+        rows = [r for r in rows if int(r.get("level", 0)) in level_set]
+
+    rng = torch.Generator().manual_seed(seed)
+    perm = torch.randperm(len(rows), generator=rng).tolist()
+    selected = [rows[i] for i in perm[: min(num_samples, len(rows))]]
+    return selected
+
+
+def format_math_prompt(tokenizer, problem: str) -> str:
+    """Format a Math500 question for long-CoT step-by-step reasoning."""
+    system_msg = (
+        "You are an expert mathematical reasoner. Solve the problem step by step, "
+        "showing all intermediate work clearly, and place your final answer inside \\boxed{}."
+    )
+    user_msg = f"Problem:\n{problem}\n\nSolve step by step and put the final answer in \\boxed{{}}."
+
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        messages = [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ]
+        try:
+            return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        except Exception:
+            pass
+    return f"{system_msg}\n\n{user_msg}\n\nSolution:\n"
+
+
+def extract_boxed_answer(text: str) -> tuple[str | None, bool]:
+    """Extract the last non-empty ``\\boxed{...}`` expression (supporting nested braces).
+
+    Skips empty ``\\boxed{}`` placeholders (e.g., when a model quotes prompt
+    instructions mid-CoT). Returns ``(extracted_answer, has_boxed)``, falling back
+    to an explicit final-answer regex with ``has_boxed=False`` when no non-empty
+    box is present.
+    """
+    search_end = len(text)
+    while search_end > 0:
+        idx = text.rfind("\\boxed{", 0, search_end)
+        if idx == -1:
+            break
+        start = idx + len("\\boxed{")
+        depth = 1
+        pos = start
+        while pos < len(text) and depth > 0:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            content = text[start : pos - 1].strip()
+            if content:
+                return content, True
+        search_end = idx
+
+    # Fallback: check for explicit "final answer is ..." phrase
+    match = re.search(r"(?:final answer|answer)\s*(?:is|:)\s*\$?([^\n$.]+)\$?", text, flags=re.IGNORECASE)
+    if match:
+        candidate = match.group(1).strip()
+        if candidate:
+            return candidate, False
+    return None, False
+
+
+def _normalize_math_str(expr: str) -> str:
+    s = expr.strip()
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = s.replace("\\left", "").replace("\\right", "")
+    s = s.replace("\\,", "").replace("\\!", "").replace("\\;", "").replace("\\ ", "")
+    s = s.replace("$", "").strip()
+    if s.endswith("."):
+        s = s[:-1].strip()
+
+    # Strip degree symbols (e.g., 72^\circ, 72^{\circ}, 72\circ, 72°)
+    s = re.sub(r"\^\{\s*\\circ\s*\}|\^\\circ|\\circ|\\degree|°", "", s)
+
+    # Strip trailing/attached unit annotations like 15\mbox{ cm}^2 or 10\text{ meters}
+    # while preserving pure-text answers (e.g., \text{Monday} -> Monday).
+    unit_stripped = re.sub(
+        r"\\(?:mbox|text|mathrm|textbf)\{[^{}]*\}(?:\s*\^\s*(?:\{[^{}]*\}|\d+))?",
+        "",
+        s,
+    ).strip()
+    if unit_stripped:
+        s = unit_stripped
+    else:
+        s = re.sub(r"\\(?:mbox|text|mathrm|textbf)\{([^{}]*)\}", r"\1", s).strip()
+
+    # Normalize \frac{a}{b} -> (a)/(b) for sympy fallback
+    s = re.sub(r"\\frac\{([^{}]+)\}\{([^{}]+)\}", r"((\1)/(\2))", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
+    s = s.replace("^", "**")
+    s = re.sub(r"\s+", "", s)
+    return s
+
+
+def answers_match(pred: str | None, gold: str) -> bool:
+    """Compare predicted and ground-truth Math500 answers (string + SymPy equivalence)."""
+    if pred is None or not pred.strip():
+        return False
+
+    p_norm = _normalize_math_str(pred)
+    g_norm = _normalize_math_str(gold)
+    if p_norm == g_norm:
+        return True
+
+    # Direct float comparison when both parse cleanly as numbers
+    try:
+        if math.isclose(float(p_norm), float(g_norm), rel_tol=1e-5, abs_tol=1e-6):
+            return True
+    except Exception:
+        pass
+
+    if HAS_SYMPY:
+        try:
+            transforms = standard_transformations + (implicit_multiplication_application,)
+            p_sym = parse_expr(p_norm, transformations=transforms)
+            g_sym = parse_expr(g_norm, transformations=transforms)
+            diff = sympy.simplify(p_sym - g_sym)
+            if diff == 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Failure-mode diagnostics: Repetition Loops & Silent Collapse
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FailureDiagnostics:
+    has_boxed: bool
+    extracted_answer: str | None
+    is_correct: bool
+    repetition_loop: bool
+    truncated: bool
+    silent_collapse: bool
+    outcome: str
+    unique_4gram_ratio: float
+    max_8gram_repeats: int
+    tail_loop_detected: bool
+
+
+def diagnose_generation(
+    generated_text: str,
+    generated_token_ids: list[int],
+    gold_answer: str,
+    hit_max_tokens: bool,
+) -> FailureDiagnostics:
+    """Classify a CoT trace into 5 mutually exclusive outcomes:
+
+    ``correct``, ``wrong_answer``, ``repetition_loop``, ``truncated``, or ``silent_collapse``.
+
+    Thresholds are calibrated for long math CoT where benign algebra phrases naturally
+    repeat 4-8 times, whereas true compression-induced loops exhibit tail periodicity,
+    ``max_8gram_repeats >= 12``, or collapsed 4-gram diversity (< 0.45).
+    """
+    extracted, has_boxed = extract_boxed_answer(generated_text)
+    is_correct = answers_match(extracted, gold_answer)
+
+    # N-gram repetition metrics on token IDs
+    n_tok = len(generated_token_ids)
+    if n_tok >= 4:
+        grams4 = [tuple(generated_token_ids[i : i + 4]) for i in range(n_tok - 3)]
+        unique_4gram_ratio = len(set(grams4)) / max(1, len(grams4))
+    else:
+        unique_4gram_ratio = 1.0
+
+    if n_tok >= 8:
+        grams8 = [tuple(generated_token_ids[i : i + 8]) for i in range(n_tok - 7)]
+        max_8gram_repeats = Counter(grams8).most_common(1)[0][1]
+    else:
+        max_8gram_repeats = 1
+
+    # Tail periodicity check: detect an exact repeating period p in [4..64] at the end of output
+    tail_loop_detected = False
+    if n_tok >= 24:
+        tail = generated_token_ids[-min(n_tok, 256) :]
+        for period in range(4, min(65, len(tail) // 3 + 1)):
+            if tail[-period:] == tail[-2 * period : -period] == tail[-3 * period : -2 * period]:
+                tail_loop_detected = True
+                break
+
+    raw_repetition_loop = bool(
+        tail_loop_detected
+        or max_8gram_repeats >= 12
+        or (n_tok >= 64 and unique_4gram_ratio < 0.45)
+    )
+
+    # Assign 5 mutually exclusive outcome buckets so summary rates sum cleanly to 100%:
+    #   1. correct
+    #   2. repetition_loop (true catastrophic loop)
+    #   3. wrong_answer (coherent boxed answer or clean non-truncated final answer, wrong value)
+    #   4. truncated (ran out of max_new_tokens while still diverse & coherent)
+    #   5. silent_collapse (premature EOS without boxed answer, empty/garbled, or low-diversity stall)
+    stripped_len = len(generated_text.strip())
+    if is_correct:
+        outcome = "correct"
+    elif raw_repetition_loop:
+        outcome = "repetition_loop"
+    elif has_boxed or (extracted is not None and not hit_max_tokens and stripped_len >= 16):
+        outcome = "wrong_answer"
+    elif hit_max_tokens and stripped_len >= 64 and unique_4gram_ratio >= 0.55:
+        outcome = "truncated"
+    else:
+        outcome = "silent_collapse"
+
+    return FailureDiagnostics(
+        has_boxed=has_boxed,
+        extracted_answer=extracted,
+        is_correct=is_correct,
+        repetition_loop=(outcome == "repetition_loop"),
+        truncated=(outcome == "truncated"),
+        silent_collapse=(outcome == "silent_collapse"),
+        outcome=outcome,
+        unique_4gram_ratio=round(unique_4gram_ratio, 4),
+        max_8gram_repeats=int(max_8gram_repeats),
+        tail_loop_detected=tail_loop_detected,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Model loading (including fast offline tiny mock mode for smoke verification)
+# ---------------------------------------------------------------------------
+
+
+class _TinyWordTokenizer:
+    """Minimal deterministic tokenizer used only with ``--tiny-mock-model``."""
+
+    def __init__(self, vocab_size: int = 256):
+        self.vocab_size = vocab_size
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+        self.chat_template = None
+
+    def __call__(self, text: str, return_tensors: str = "pt") -> dict[str, torch.Tensor]:
+        ids = [2 + (b % (self.vocab_size - 2)) for b in text.encode("utf-8")[:64]]
+        if not ids:
+            ids = [2]
+        input_ids = torch.tensor([ids], dtype=torch.long)
+        return {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+
+    def decode(self, token_ids, skip_special_tokens: bool = True) -> str:
+        vals = token_ids.tolist() if isinstance(token_ids, torch.Tensor) else list(token_ids)
+        return " ".join(f"t{int(t)}" for t in vals if not (skip_special_tokens and t in (0, 1)))
+
+
+def load_model_and_tokenizer(
+    model_name: str,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    load_in_4bit: bool = False,
+    tiny_mock_model: bool = False,
+):
+    """Load HF model with ``attn_implementation="sdpa"`` and guarded CUDA-only 4-bit option."""
+    if tiny_mock_model:
+        torch.manual_seed(0)
+        cfg = Qwen2Config(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=512,
+            attn_implementation="sdpa",
+        )
+        model = Qwen2ForCausalLM(cfg).to(device=device, dtype=dtype).eval()
+        return model, _TinyWordTokenizer(vocab_size=256)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=False)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+
+    load_kwargs: dict[str, Any] = {
+        "attn_implementation": "sdpa",
+        "low_cpu_mem_usage": True,
+    }
+
+    if load_in_4bit:
+        if device.type == "cuda":
+            try:
+                from transformers import BitsAndBytesConfig
+
+                load_kwargs["quantization_config"] = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=dtype,
+                    bnb_4bit_quant_type="nf4",
+                    bnb_4bit_use_double_quant=True,
+                )
+                load_kwargs["device_map"] = "auto"
+            except Exception as exc:
+                print(f"[warn] bitsandbytes 4-bit unavailable ({exc}); falling back to {dtype}.")
+                load_kwargs["dtype"] = dtype
+        else:
+            print(f"[warn] --load-in-4bit is CUDA-only; ignoring on device={device.type}.")
+            load_kwargs["dtype"] = dtype
+    else:
+        load_kwargs["dtype"] = dtype
+        if device.type == "cuda" and torch.cuda.device_count() > 1:
+            # Automatically shards across Kaggle 2x T4 when helpful
+            load_kwargs["device_map"] = "auto"
+
+    try:
+        model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+    except TypeError:
+        # Compatibility fallback for older transformers using `torch_dtype`
+        if "dtype" in load_kwargs:
+            load_kwargs["torch_dtype"] = load_kwargs.pop("dtype")
+        model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+
+    if "device_map" not in load_kwargs:
+        model = model.to(device)
+    model.eval()
+    return model, tokenizer
+
+
+# ---------------------------------------------------------------------------
+# Benchmark runner
+# ---------------------------------------------------------------------------
+
+
+def extract_final_kv_len(past_key_values) -> int:
+    """Safely extract final sequence length from HF DynamicCache across transformers versions."""
+    if past_key_values is None:
+        return 0
+    if hasattr(past_key_values, "layers") and len(past_key_values.layers) > 0:
+        layer0 = past_key_values.layers[0]
+        if getattr(layer0, "keys", None) is not None and layer0.keys.ndim >= 3:
+            return int(layer0.keys.shape[2])
+    if hasattr(past_key_values, "get_seq_length"):
+        return int(past_key_values.get_seq_length())
+    return 0
+
+
+def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    device = resolve_device(args.device)
+    dtype = resolve_dtype(device, args.dtype)
+    results_dir = Path(args.output_dir)
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    print(
+        f"[info] Device={device} | Dtype={dtype} | Attn=sdpa | "
+        f"Model={'tiny-mock' if args.tiny_mock_model else args.model}"
+    )
+
+    model, tokenizer = load_model_and_tokenizer(
+        args.model,
+        device=device,
+        dtype=dtype,
+        load_in_4bit=args.load_in_4bit,
+        tiny_mock_model=args.tiny_mock_model,
+    )
+
+    levels = [int(x) for x in args.levels.split(",") if x.strip()] if args.levels else None
+    problems = load_math500(
+        num_samples=args.num_samples,
+        seed=args.seed,
+        levels=levels,
+        use_smoke_problems=(args.smoke_test or args.tiny_mock_model),
+    )
+    print(f"[info] Loaded {len(problems)} Math500 problems.")
+
+    # Build (method, target_size) sweep configs; baseline only runs once with target_size=0
+    configs: list[tuple[str, int]] = []
+    for method in args.methods:
+        if method.lower() == "baseline":
+            configs.append(("baseline", 0))
+        else:
+            for t_size in args.target_sizes:
+                configs.append((method.lower(), int(t_size)))
+
+    traces_path = results_dir / f"{args.run_name}_traces.jsonl"
+    summary_rows: list[dict[str, Any]] = []
+
+    # Resolve model input device (supports multi-GPU device_map="auto" e.g. Kaggle 2x T4)
+    input_device = next(model.parameters()).device
+
+    with traces_path.open("w", encoding="utf-8") as trace_fp:
+        for method, target_size in configs:
+            label = f"{method}" if method == "baseline" else f"{method}@T{target_size}"
+            print(f"\n=== Running {label} (interval={args.compression_interval}, max_new={args.max_new_tokens}) ===")
+
+            press = build_press(
+                method,
+                target_size=max(target_size, 1),
+                compression_interval=args.compression_interval,
+                hidden_states_buffer_size=args.hidden_states_buffer_size,
+                projection_dim=args.projection_dim,
+                num_sink_tokens=args.num_sink_tokens,
+                prompt_anchor_tokens=args.prompt_anchor_tokens,
+                recent_window_size=args.recent_window_size,
+                score_smoothing=args.score_smoothing,
+                value_weight=args.value_weight,
+                key_weight=args.key_weight,
+                recency_decay=args.recency_decay,
+                preserve_order=(not args.no_preserve_order),
+                seed=args.seed,
+            )
+
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": args.max_new_tokens,
+                "use_cache": True,
+                "return_dict_in_generate": True,
+                "pad_token_id": tokenizer.pad_token_id,
+                "eos_token_id": None if args.tiny_mock_model else tokenizer.eos_token_id,
+            }
+            if args.do_sample and args.temperature > 0.0:
+                gen_kwargs["do_sample"] = True
+                gen_kwargs["temperature"] = args.temperature
+                gen_kwargs["top_p"] = args.top_p
+            else:
+                gen_kwargs["do_sample"] = False
+                # Clear model default sampling flags so greedy runs emit no warnings
+                if getattr(model, "generation_config", None) is not None:
+                    model.generation_config.temperature = None
+                    model.generation_config.top_p = None
+
+            records: list[dict[str, Any]] = []
+            for idx, item in enumerate(problems):
+                prompt = format_math_prompt(tokenizer, item["problem"])
+                encoded = tokenizer(prompt, return_tensors="pt")
+                input_ids = encoded["input_ids"].to(input_device)
+                attention_mask = encoded["attention_mask"].to(input_device)
+                prompt_len = int(input_ids.shape[1])
+
+                clear_device_cache(device)
+                if gen_kwargs["do_sample"]:
+                    torch.manual_seed(args.seed + idx)
+                ctx = press(model) if press is not None else nullcontext()
+
+                with DeviceProfiler(device) as prof:
+                    with torch.no_grad(), ctx:
+                        outputs = model.generate(
+                            input_ids=input_ids,
+                            attention_mask=attention_mask,
+                            **gen_kwargs,
+                        )
+
+                gen_ids_tensor = outputs.sequences[0, prompt_len:].detach().cpu()
+                gen_ids = gen_ids_tensor.tolist()
+                gen_text = tokenizer.decode(gen_ids, skip_special_tokens=True)
+                final_kv_len = extract_final_kv_len(outputs.past_key_values)
+                hit_max = len(gen_ids) >= args.max_new_tokens
+
+                diag = diagnose_generation(
+                    generated_text=gen_text,
+                    generated_token_ids=gen_ids,
+                    gold_answer=str(item["answer"]),
+                    hit_max_tokens=hit_max,
+                )
+
+                tok_per_s = len(gen_ids) / max(prof.elapsed_s, 1e-6)
+                record = {
+                    "run_name": args.run_name,
+                    "method": method,
+                    "target_size": target_size,
+                    "compression_interval": args.compression_interval,
+                    "sample_idx": idx,
+                    "unique_id": item.get("unique_id", f"math500/{idx}"),
+                    "level": item.get("level", None),
+                    "subject": item.get("subject", None),
+                    "gold_answer": str(item["answer"]),
+                    "prompt_tokens": prompt_len,
+                    "generated_tokens": len(gen_ids),
+                    "final_kv_len": final_kv_len,
+                    "hit_max_tokens": hit_max,
+                    "elapsed_s": round(prof.elapsed_s, 4),
+                    "tokens_per_sec": round(tok_per_s, 2),
+                    "peak_mem_mb": round(prof.peak_mem_mb, 2),
+                    **asdict(diag),
+                    "generated_text_preview": gen_text[:400],
+                }
+                records.append(record)
+                trace_fp.write(json.dumps(record) + "\n")
+                trace_fp.flush()
+
+                print(
+                    f"  [{idx + 1}/{len(problems)}] {record['unique_id']} | "
+                    f"outcome={diag.outcome:15s} | gen={len(gen_ids):4d} tok | "
+                    f"kv={final_kv_len:4d} | uniq4={diag.unique_4gram_ratio:.2f} | "
+                    f"{tok_per_s:5.1f} tok/s"
+                )
+
+            n = max(1, len(records))
+            summary = {
+                "run_name": args.run_name,
+                "model": "tiny-mock" if args.tiny_mock_model else args.model,
+                "device": str(device),
+                "dtype": str(dtype),
+                "method": method,
+                "target_size": target_size,
+                "compression_interval": args.compression_interval,
+                "num_samples": len(records),
+                "accuracy": round(sum(r["outcome"] == "correct" for r in records) / n, 4),
+                "wrong_answer_rate": round(sum(r["outcome"] == "wrong_answer" for r in records) / n, 4),
+                "repetition_loop_rate": round(sum(r["outcome"] == "repetition_loop" for r in records) / n, 4),
+                "truncated_rate": round(sum(r["outcome"] == "truncated" for r in records) / n, 4),
+                "silent_collapse_rate": round(sum(r["outcome"] == "silent_collapse" for r in records) / n, 4),
+                "tail_loop_rate": round(sum(r["tail_loop_detected"] for r in records) / n, 4),
+                "boxed_rate": round(sum(r["has_boxed"] for r in records) / n, 4),
+                "avg_generated_tokens": round(sum(r["generated_tokens"] for r in records) / n, 1),
+                "avg_final_kv_len": round(sum(r["final_kv_len"] for r in records) / n, 1),
+                "avg_unique_4gram_ratio": round(sum(r["unique_4gram_ratio"] for r in records) / n, 4),
+                "avg_tokens_per_sec": round(sum(r["tokens_per_sec"] for r in records) / n, 2),
+                "avg_peak_mem_mb": round(sum(r["peak_mem_mb"] for r in records) / n, 2),
+            }
+            summary_rows.append(summary)
+            print(
+                f"  --> Summary {label}: acc={summary['accuracy']*100:.1f}%, "
+                f"wrong={summary['wrong_answer_rate']*100:.1f}%, "
+                f"loop={summary['repetition_loop_rate']*100:.1f}%, "
+                f"trunc={summary['truncated_rate']*100:.1f}%, "
+                f"collapse={summary['silent_collapse_rate']*100:.1f}%, "
+                f"avg_kv={summary['avg_final_kv_len']:.0f}, "
+                f"speed={summary['avg_tokens_per_sec']:.1f} tok/s"
+            )
+
+    summary_json_path = results_dir / f"{args.run_name}_summary.json"
+    summary_csv_path = results_dir / f"{args.run_name}_summary.csv"
+
+    payload = {
+        "metadata": {
+            "run_name": args.run_name,
+            "model": "tiny-mock" if args.tiny_mock_model else args.model,
+            "device": str(device),
+            "dtype": str(dtype),
+            "attn_implementation": "sdpa",
+            "max_new_tokens": args.max_new_tokens,
+            "do_sample": bool(args.do_sample and args.temperature > 0.0),
+            "temperature": args.temperature if args.do_sample else 0.0,
+            "top_p": args.top_p if args.do_sample else 1.0,
+            "preserve_order": not args.no_preserve_order,
+            "compression_interval": args.compression_interval,
+            "num_samples": len(problems),
+            "seed": args.seed,
+        },
+        "results": summary_rows,
+    }
+    summary_json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    if summary_rows:
+        with summary_csv_path.open("w", newline="", encoding="utf-8") as csv_fp:
+            writer = csv.DictWriter(csv_fp, fieldnames=list(summary_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(summary_rows)
+
+    print(f"\n[done] Saved traces  -> {traces_path}")
+    print(f"[done] Saved summary -> {summary_json_path}")
+    print(f"[done] Saved CSV     -> {summary_csv_path}")
+    return payload
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Benchmark CurDKVPress and ReasoningCurDKVPress on Math500 long-CoT decoding."
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+        help="HuggingFace model ID (default: deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B).",
+    )
+    parser.add_argument(
+        "--methods",
+        nargs="+",
+        default=["baseline", "curdkv", "reasoning_curdkv", "streaming_llm", "knorm"],
+        help="Press methods to benchmark.",
+    )
+    parser.add_argument(
+        "--target-sizes",
+        nargs="+",
+        type=int,
+        default=[256, 512],
+        help="KV cache target token budgets for DecodingPress.",
+    )
+    parser.add_argument("--compression-interval", type=int, default=128, help="Steps between compressions.")
+    parser.add_argument(
+        "--hidden-states-buffer-size",
+        type=int,
+        default=0,
+        help="Buffered hidden states for DecodingPress (0 for zero-overhead norm/CUR scorers).",
+    )
+    parser.add_argument("--max-new-tokens", type=int, default=2048, help="Max CoT decoding tokens per problem.")
+    parser.add_argument("--num-samples", type=int, default=20, help="Number of Math500 problems to evaluate.")
+    parser.add_argument("--levels", type=str, default="", help="Optional comma-separated Math500 levels (e.g. '1,2,3').")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for sampling & CurDKV projection.")
+
+    # Decoding sampling controls
+    parser.add_argument(
+        "--do-sample",
+        action="store_true",
+        help="Enable nucleus sampling (recommended for DeepSeek-R1 with --temperature 0.6 --top-p 0.95).",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature (defaults to 0.6 when --do-sample is set, 0.0 for greedy).",
+    )
+    parser.add_argument("--top-p", type=float, default=0.95, help="Top-p nucleus sampling threshold (used with --do-sample).")
+
+    # CurDKV / ReasoningCurDKVPress hyperparameters
+    parser.add_argument("--projection-dim", type=int, default=20, help="CurDKV Gaussian projection rank r.")
+    parser.add_argument("--num-sink-tokens", type=int, default=4, help="Initial attention sink tokens.")
+    parser.add_argument("--prompt-anchor-tokens", type=int, default=32, help="Protected prefix tokens in ReasoningCurDKV.")
+    parser.add_argument("--recent-window-size", type=int, default=64, help="Protected tail tokens in ReasoningCurDKV.")
+    parser.add_argument("--score-smoothing", choices=["log", "sqrt", "none"], default="log")
+    parser.add_argument("--value-weight", type=float, default=0.6)
+    parser.add_argument("--key-weight", type=float, default=0.4)
+    parser.add_argument("--recency-decay", type=float, default=0.0005)
+    parser.add_argument(
+        "--no-preserve-order",
+        action="store_true",
+        help="Ablation: disable chronological index sorting in CurDKVPress and ReasoningCurDKVPress.",
+    )
+
+    # Hardware & output controls
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "fp16", "bf16", "fp32"])
+    parser.add_argument(
+        "--load-in-4bit",
+        action="store_true",
+        help="Enable 4-bit bitsandbytes quantization on CUDA only (ignored safely on MPS/CPU).",
+    )
+    parser.add_argument("--output-dir", type=str, default=str(REPO_ROOT / "results"))
+    parser.add_argument("--run-name", type=str, default="math500_probe")
+    parser.add_argument("--smoke-test", action="store_true", help="Use 4 built-in mini math problems (offline-safe).")
+    parser.add_argument(
+        "--tiny-mock-model",
+        action="store_true",
+        help="Use a tiny random-weight Qwen2 model + smoke problems for fast CI/pipeline verification.",
+    )
+    args = parser.parse_args(argv)
+    if args.temperature is None:
+        args.temperature = 0.6 if args.do_sample else 0.0
+    return args
+
+
+if __name__ == "__main__":
+    run_benchmark(parse_args())

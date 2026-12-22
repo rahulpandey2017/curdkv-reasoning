@@ -1,0 +1,507 @@
+"""Unit and DecodingPress integration tests for CurDKVPress and ReasoningCurDKVPress."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from kvpress import DecodingPress
+from kvpress.utils import compute_n_kept
+from transformers import Qwen2Config, Qwen2ForCausalLM
+
+from src.curdkv_press import CurDKVPress, ReasoningCurDKVPress
+
+
+def _make_dummy_module(head_dim: int = 64, layer_idx: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        head_dim=head_dim,
+        layer_idx=layer_idx,
+        config=SimpleNamespace(num_attention_heads=8, num_key_value_heads=2),
+    )
+
+
+def _available_devices() -> list[str]:
+    devices = ["cpu"]
+    if torch.backends.mps.is_available():
+        devices.append("mps")
+    if torch.cuda.is_available():
+        devices.append("cuda")
+    return devices
+
+
+# ---------------------------------------------------------------------------
+# CurDKVPress unit tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("leverage_type", ["kv_product", "key", "value", "kv_avg"])
+@pytest.mark.parametrize("use_random_projection", [True, False])
+@pytest.mark.parametrize("use_local_normalization", [False, True])
+def test_curdkv_score_shapes_and_finiteness(
+    leverage_type: str,
+    use_random_projection: bool,
+    use_local_normalization: bool,
+):
+    torch.manual_seed(0)
+    bsz, n_kv_heads, seq_len, head_dim = 2, 4, 65, 64
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    hidden = torch.randn(bsz, seq_len, 128)
+    module = _make_dummy_module(head_dim=head_dim)
+
+    press = CurDKVPress(
+        compression_ratio=0.5,
+        projection_dim=20,
+        num_sink_tokens=4,
+        leverage_type=leverage_type,
+        use_random_projection=use_random_projection,
+        use_local_normalization=use_local_normalization,
+        seed=42,
+    )
+    scores = press.score(module, hidden, keys, values, attentions=None, kwargs={})
+
+    assert scores.shape == (bsz, n_kv_heads, seq_len)
+    assert torch.isfinite(scores).all()
+    assert (scores >= 0).all()
+    # Sinks must strictly outrank all non-sink normalized scores (<= 1.0)
+    assert (scores[:, :, :4] > 1.0).all()
+    assert (scores[:, :, 4:] <= 1.0 + 1e-6).all()
+
+
+def test_curdkv_sink_preservation_under_tiny_sink_norms():
+    torch.manual_seed(1)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 40, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim) * 10.0
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim) * 10.0
+    # Make sink tokens nearly zero so only explicit sink protection can save them
+    keys[:, :, :4, :] = 1e-5
+    values[:, :, :4, :] = 1e-5
+    # Encode unique marker in dim 0 of sinks to verify retention
+    for idx in range(4):
+        keys[:, :, idx, 0] = -1000.0 - idx
+
+    module = _make_dummy_module(head_dim=head_dim)
+    press = CurDKVPress(compression_ratio=0.75, num_sink_tokens=4, seed=7)
+    comp_k, comp_v = press.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+
+    expected_len = compute_n_kept(seq_len, 0.75)
+    assert comp_k.shape == (bsz, n_kv_heads, expected_len, head_dim)
+    assert comp_v.shape == (bsz, n_kv_heads, expected_len, head_dim)
+
+    # All 4 sink markers must survive compression
+    kept_markers = comp_k[0, 0, :, 0].tolist()
+    for idx in range(4):
+        assert (-1000.0 - idx) in kept_markers
+
+
+def test_curdkv_fp16_numerical_stability_and_dtype_preservation():
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 32, 64
+    # Extreme magnitudes that would overflow fp16 squared-norm products (300^2 = 90000 > 65504)
+    keys = torch.full((bsz, n_kv_heads, seq_len, head_dim), 300.0, dtype=torch.float16)
+    values = torch.full((bsz, n_kv_heads, seq_len, head_dim), 300.0, dtype=torch.float16)
+    # Also test all-zero tokens (division-by-zero hazard)
+    keys[:, :, 5:10, :] = 0.0
+    values[:, :, 5:10, :] = 0.0
+
+    module = _make_dummy_module(head_dim=head_dim)
+    press = CurDKVPress(compression_ratio=0.5, seed=123)
+    scores = press.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert scores.dtype == torch.float32
+    assert torch.isfinite(scores).all()
+
+    comp_k, comp_v = press.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    # Cached KV tensors stay in original fp16 dtype
+    assert comp_k.dtype == torch.float16
+    assert comp_v.dtype == torch.float16
+
+
+def test_curdkv_zero_compression_and_short_sequence_edges():
+    module = _make_dummy_module(head_dim=16)
+    keys = torch.randn(1, 2, 3, 16)
+    values = torch.randn(1, 2, 3, 16)
+
+    # Zero compression ratio is a no-op
+    noop = CurDKVPress(compression_ratio=0.0, num_sink_tokens=4)
+    out_k, out_v = noop.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert torch.equal(out_k, keys)
+    assert torch.equal(out_v, values)
+
+    # Sequence shorter than num_sink_tokens must not crash
+    short = CurDKVPress(compression_ratio=0.5, num_sink_tokens=8, seed=0)
+    scores = short.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert scores.shape == (1, 2, 3)
+    assert torch.isfinite(scores).all()
+
+
+@pytest.mark.parametrize("device", _available_devices())
+def test_curdkv_seed_reproducibility_across_devices(device: str):
+    torch.manual_seed(99)
+    keys_cpu = torch.randn(1, 2, 48, 32)
+    values_cpu = torch.randn(1, 2, 48, 32)
+    module = _make_dummy_module(head_dim=32, layer_idx=3)
+
+    press = CurDKVPress(compression_ratio=0.5, projection_dim=20, seed=2025)
+    ref = press.score(module, torch.empty(1, 1, 1), keys_cpu, values_cpu, None, {})
+    cur = press.score(
+        module,
+        torch.empty(1, 1, 1, device=device),
+        keys_cpu.to(device),
+        values_cpu.to(device),
+        None,
+        {},
+    ).cpu()
+    assert torch.allclose(ref, cur, atol=1e-5, rtol=1e-4)
+
+
+def test_curdkv_preserve_order_default_and_ablation_toggle():
+    torch.manual_seed(17)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 64, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    # Stamp chronological index into dim 0 (tiny scale so it doesn't distort norms)
+    pos_ids = torch.arange(seq_len, dtype=torch.float32)
+    values[:, :, :, 0] = pos_ids * 1e-6
+
+    module = _make_dummy_module(head_dim=head_dim, layer_idx=2)
+
+    # Default CurDKVPress preserves chronological order and caches seeded projection matrix
+    ordered = CurDKVPress(compression_ratio=0.5, num_sink_tokens=4, seed=42)
+    assert ordered.preserve_order is True
+    _, comp_v_ord = ordered.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    kept_ord = torch.round(comp_v_ord[0, 0, :, 0] * 1e6).to(torch.long).tolist()
+    assert kept_ord == sorted(kept_ord)
+    assert kept_ord[:4] == [0, 1, 2, 3]
+    assert len(ordered._proj_cache) == 1
+
+    # Second call reuses the cached projection tensor (exact same object)
+    cached_proj_before = next(iter(ordered._proj_cache.values()))
+    ordered.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert next(iter(ordered._proj_cache.values())) is cached_proj_before
+
+    # Ablation toggle preserve_order=False returns the exact same token set in score-sorted order
+    unordered = CurDKVPress(compression_ratio=0.5, num_sink_tokens=4, preserve_order=False, seed=42)
+    _, comp_v_unord = unordered.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    kept_unord = torch.round(comp_v_unord[0, 0, :, 0] * 1e6).to(torch.long).tolist()
+    assert sorted(kept_unord) == kept_ord
+    assert kept_unord != sorted(kept_unord)
+
+
+def test_invalid_hyperparameters_raise():
+    with pytest.raises(ValueError):
+        CurDKVPress(projection_dim=0)
+    with pytest.raises(ValueError):
+        CurDKVPress(num_sink_tokens=-1)
+    with pytest.raises(ValueError):
+        CurDKVPress(leverage_type="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ReasoningCurDKVPress(score_smoothing="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ReasoningCurDKVPress(value_weight=0.0, key_weight=0.0)
+
+
+# ---------------------------------------------------------------------------
+# ReasoningCurDKVPress unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_reasoning_curdkv_protects_anchor_and_recent_window_in_order():
+    torch.manual_seed(42)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 128, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim) * 5.0
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim) * 5.0
+
+    # Zero out norms in prefix anchor (0..15) and tail recent window (104..127)
+    keys[:, :, :16, :] = 1e-4
+    values[:, :, :16, :] = 1e-4
+    keys[:, :, -24:, :] = 1e-4
+    values[:, :, -24:, :] = 1e-4
+
+    # Stamp true chronological position index into value[..., 0] (tiny perturbation)
+    # Use a separate tensor to track chronological positions cleanly:
+    pos_ids = torch.arange(seq_len, dtype=torch.float32)
+    values[:, :, :, 0] = pos_ids * 1e-6
+
+    module = _make_dummy_module(head_dim=head_dim)
+    press = ReasoningCurDKVPress(
+        compression_ratio=0.5,  # keep 64 tokens
+        num_sink_tokens=4,
+        prompt_anchor_tokens=16,
+        recent_window_size=24,
+        preserve_order=True,
+        seed=11,
+    )
+    comp_k, comp_v = press.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert comp_k.shape == (bsz, n_kv_heads, 64, head_dim)
+
+    kept_positions = torch.round(comp_v[0, 0, :, 0] * 1e6).to(torch.long).tolist()
+    # Strictly chronological order preserved!
+    assert kept_positions == sorted(kept_positions)
+    # Entire prompt anchor 0..15 preserved at the front
+    assert kept_positions[:16] == list(range(16))
+    # Entire recent window 104..127 preserved at the tail
+    assert kept_positions[-24:] == list(range(seq_len - 24, seq_len))
+
+
+def test_reasoning_curdkv_tight_budget_clamping_keeps_sinks():
+    torch.manual_seed(5)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 100, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    keys[:, :, :4, :] = 0.0
+    values[:, :, :4, :] = 0.0
+
+    module = _make_dummy_module(head_dim=head_dim)
+    # Budget = 20 tokens, which is smaller than prompt_anchor (32) + recent_window (64)
+    press = ReasoningCurDKVPress(
+        compression_ratio=0.8,
+        num_sink_tokens=4,
+        prompt_anchor_tokens=32,
+        recent_window_size=64,
+        seed=3,
+    )
+    comp_k, comp_v = press.compress(module, torch.empty(1, 1, 1), keys, values, None, {})
+    expected_len = compute_n_kept(seq_len, 0.8)
+    assert comp_k.shape == (bsz, n_kv_heads, expected_len, head_dim)
+    assert torch.isfinite(comp_k).all()
+    # First 4 tokens must still be the zero-norm sinks
+    assert torch.allclose(comp_k[:, :, :4, :], torch.zeros_like(comp_k[:, :, :4, :]))
+
+
+@pytest.mark.parametrize("smoothing", ["log", "sqrt", "none"])
+def test_reasoning_curdkv_smoothing_and_recency_bias(smoothing: str):
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 60, 32
+    # Identical tokens across the middle so recency_decay must break ties monotonically
+    base_k = torch.ones(bsz, n_kv_heads, seq_len, head_dim)
+    base_v = torch.ones(bsz, n_kv_heads, seq_len, head_dim)
+    module = _make_dummy_module(head_dim=head_dim)
+
+    press = ReasoningCurDKVPress(
+        compression_ratio=0.5,
+        num_sink_tokens=4,
+        prompt_anchor_tokens=8,
+        recent_window_size=8,
+        score_smoothing=smoothing,
+        recency_decay=0.01,
+        seed=0,
+    )
+    scores = press.score(module, torch.empty(1, 1, 1), base_k, base_v, None, {})
+    mid = scores[0, 0, 8:-8]
+    # Monotonically increasing toward the more recent tokens
+    assert (mid[1:] > mid[:-1]).all()
+
+
+def test_reasoning_curdkv_dampens_outlier_spike_vs_vanilla():
+    torch.manual_seed(13)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 64, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    # Inject a single extreme outlier spike at position 20
+    keys[:, :, 20, :] *= 25.0
+    values[:, :, 20, :] *= 25.0
+
+    module = _make_dummy_module(head_dim=head_dim)
+    vanilla = CurDKVPress(num_sink_tokens=4, use_random_projection=False)
+    reasoning = ReasoningCurDKVPress(
+        num_sink_tokens=4,
+        prompt_anchor_tokens=4,
+        recent_window_size=0,
+        score_smoothing="log",
+        recency_decay=0.0,
+        use_random_projection=False,
+    )
+
+    s_van = vanilla.score(module, torch.empty(1, 1, 1), keys, values, None, {})[0, 0, 4:]
+    s_rea = reasoning.score(module, torch.empty(1, 1, 1), keys, values, None, {})[0, 0, 4:]
+
+    # Outlier share of total probability mass should be dramatically lower under log smoothing
+    assert s_rea.max().item() < s_van.max().item() * 0.25
+
+
+# ---------------------------------------------------------------------------
+# End-to-end DecodingPress integration tests with SDPA attention
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("device", _available_devices())
+@pytest.mark.parametrize("press_cls", [CurDKVPress, ReasoningCurDKVPress])
+def test_decoding_press_end_to_end_generation_sdpa(device: str, press_cls):
+    torch.manual_seed(0)
+    config = Qwen2Config(
+        vocab_size=256,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=256,
+        attn_implementation="sdpa",
+    )
+    model = Qwen2ForCausalLM(config).to(device).eval()
+
+    if press_cls is CurDKVPress:
+        base_press = CurDKVPress(projection_dim=16, num_sink_tokens=4, seed=42)
+    else:
+        base_press = ReasoningCurDKVPress(
+            projection_dim=16,
+            num_sink_tokens=4,
+            prompt_anchor_tokens=6,
+            recent_window_size=6,
+            seed=42,
+        )
+
+    target_size = 16
+    compression_interval = 8
+    decoding_press = DecodingPress(
+        base_press=base_press,
+        target_size=target_size,
+        compression_interval=compression_interval,
+        hidden_states_buffer_size=0,
+    )
+
+    input_ids = torch.randint(1, 250, (1, 10), device=device)
+    attention_mask = torch.ones_like(input_ids)
+
+    with torch.no_grad(), decoding_press(model):
+        outputs = model.generate(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            max_new_tokens=32,
+            do_sample=False,
+            use_cache=True,
+            return_dict_in_generate=True,
+            pad_token_id=0,
+            eos_token_id=None,
+        )
+
+    seq = outputs.sequences
+    assert seq.shape == (1, 10 + 32)
+    past_kv = outputs.past_key_values
+    assert past_kv is not None
+    # After 42 total tokens with target_size=16 and interval=8, cache must stay bounded
+    # well below full uncompressed length (42) and <= target_size + compression_interval
+    cached_len = past_kv.layers[0].keys.shape[2]
+    assert cached_len <= target_size + compression_interval
+    assert cached_len < 42
+    assert torch.isfinite(past_kv.layers[0].keys).all()
+    assert torch.isfinite(past_kv.layers[0].values).all()
+
+
+# ---------------------------------------------------------------------------
+# Experiment grading & failure-mode diagnostic tests
+# ---------------------------------------------------------------------------
+
+
+def test_math_answer_extraction_and_equivalence():
+    from experiments.reasoning_probe import answers_match, extract_boxed_answer
+
+    ans, has_box = extract_boxed_answer("Step 1... Therefore the value is \\boxed{\\frac{11}{8}}.")
+    assert has_box is True
+    assert ans == "\\frac{11}{8}"
+    assert answers_match(ans, "\\dfrac{11}{8}")
+    assert answers_match("1.375", "\\frac{11}{8}")
+    assert not answers_match("12/8", "\\frac{11}{8}")
+
+    fallback, has_box2 = extract_boxed_answer("Thus, the final answer is 42.")
+    assert has_box2 is False
+    assert fallback == "42"
+    assert answers_match(fallback, "42")
+
+    # Degree symbols and \mbox/\text unit stripping
+    assert answers_match("72^\\circ", "72")
+    assert answers_match("72^{\\circ}", "72")
+    assert answers_match("72°", "72")
+    assert answers_match("15", "15\\mbox{ cm}^2")
+    assert answers_match("15\\text{ cm}^2", "15\\mbox{ cm}^2")
+    # Pure text answers remain intact (not stripped to empty)
+    assert answers_match("\\text{Monday}", "Monday")
+    assert not answers_match("\\text{Tuesday}", "Monday")
+
+    # Skipping empty \boxed{} placeholders
+    ans_skip, has_box_skip = extract_boxed_answer(
+        "We get \\boxed{72^\\circ}. Wait, remember to format inside \\boxed{}."
+    )
+    assert has_box_skip is True
+    assert ans_skip == "72^\\circ"
+    assert answers_match(ans_skip, "72")
+
+    # Only empty \boxed{} -> has_boxed=False (does not return empty string)
+    ans_empty, has_box_empty = extract_boxed_answer("Remember to put the result in \\boxed{}.")
+    assert has_box_empty is False
+    assert ans_empty is None
+
+
+def test_failure_mode_diagnostics_classification():
+    from experiments.reasoning_probe import diagnose_generation, parse_args
+
+    # 1. Correct CoT (even with benign math phrase repeated 6 times -> must NOT be flagged as loop)
+    benign_repeat = list(range(100, 130)) + [10, 11, 12, 13, 14, 15, 16, 17] * 1 + list(range(130, 160))
+    for k in range(5):
+        benign_repeat += [10, 11, 12, 13, 14, 15, 16, 17] + list(range(200 + 10 * k, 210 + 10 * k))
+    ok = diagnose_generation(
+        "Let us solve 3x + 7 = 22 -> 3x = 15 -> x = \\boxed{5}.",
+        benign_repeat,
+        gold_answer="5",
+        hit_max_tokens=False,
+    )
+    assert ok.outcome == "correct"
+    assert ok.max_8gram_repeats == 6
+    assert not ok.repetition_loop and not ok.truncated and not ok.silent_collapse
+
+    # 2. Repetition loop (period-6 repeating cycle at tail)
+    loop_tokens = list(range(10, 30)) + [42, 43, 44, 45, 46, 47] * 12
+    loop = diagnose_generation(
+        "wait let me recheck " * 20,
+        loop_tokens,
+        gold_answer="5",
+        hit_max_tokens=True,
+    )
+    assert loop.outcome == "repetition_loop"
+    assert loop.repetition_loop is True
+    assert loop.tail_loop_detected is True
+    assert not loop.truncated and not loop.silent_collapse
+
+    # 3. Truncated (diverse coherent CoT that hit max_new_tokens mid-thought)
+    trunc = diagnose_generation(
+        "We start by rewriting the expression carefully and examining intermediate algebraic factors across cases.",
+        list(range(200, 320)),
+        gold_answer="5",
+        hit_max_tokens=True,
+    )
+    assert trunc.outcome == "truncated"
+    assert trunc.truncated is True
+    assert not trunc.silent_collapse and not trunc.repetition_loop
+
+    # 4. Silent collapse (premature EOS without boxed answer)
+    collapse = diagnose_generation(
+        "We start by rewriting the expression...",
+        list(range(200, 225)),
+        gold_answer="5",
+        hit_max_tokens=False,
+    )
+    assert collapse.outcome == "silent_collapse"
+    assert collapse.silent_collapse is True
+    assert not trunc.has_boxed
+
+    # 5. Coherent wrong answer (has boxed answer, no loop, wrong value)
+    wrong = diagnose_generation(
+        "Computing carefully we obtain \\boxed{7}.",
+        list(range(500, 560)),
+        gold_answer="5",
+        hit_max_tokens=False,
+    )
+    assert wrong.outcome == "wrong_answer"
+
+    # Sampling CLI defaults
+    greedy_args = parse_args([])
+    assert greedy_args.do_sample is False
+    assert greedy_args.temperature == 0.0
+    assert greedy_args.top_p == 0.95
+    assert greedy_args.max_new_tokens == 2048
+
+    sampled_args = parse_args(["--do-sample", "--no-preserve-order"])
+    assert sampled_args.do_sample is True
+    assert sampled_args.temperature == 0.6
+    assert sampled_args.top_p == 0.95
+    assert sampled_args.no_preserve_order is True
+
