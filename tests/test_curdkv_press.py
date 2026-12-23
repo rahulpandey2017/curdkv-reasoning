@@ -499,9 +499,314 @@ def test_failure_mode_diagnostics_classification():
     assert greedy_args.top_p == 0.95
     assert greedy_args.max_new_tokens == 2048
 
-    sampled_args = parse_args(["--do-sample", "--no-preserve-order"])
+    sampled_args = parse_args(["--do-sample", "--no-preserve-order", "--resume", "--multi-gpu", "--device", "cuda:1"])
     assert sampled_args.do_sample is True
     assert sampled_args.temperature == 0.6
     assert sampled_args.top_p == 0.95
     assert sampled_args.no_preserve_order is True
+    assert sampled_args.resume is True
+    assert sampled_args.multi_gpu is True
+    assert sampled_args.device == "cuda:1"
+
+
+def test_reasoning_curdkv_proportional_ratios_and_validation():
+    # Invalid ratios must fail validation
+    for bad in (-0.01, 1.01):
+        with pytest.raises(ValueError):
+            ReasoningCurDKVPress(prompt_anchor_ratio=bad)
+        with pytest.raises(ValueError):
+            ReasoningCurDKVPress(recent_window_ratio=bad)
+
+    press = ReasoningCurDKVPress(
+        num_sink_tokens=4,
+        prompt_anchor_ratio=0.05,
+        recent_window_ratio=0.12,
+    )
+
+    # Budget 256 -> prefix = max(4, round(12.8)=13) = 13, recent = round(30.72)=31
+    assert press._resolve_protected_spans(seq_len=1024, budget=256) == (13, 31)
+    # Budget 512 -> prefix = max(4, round(25.6)=26) = 26, recent = round(61.44)=61
+    assert press._resolve_protected_spans(seq_len=1024, budget=512) == (26, 61)
+    # Very small budget where ratio * budget < num_sink_tokens -> still preserves num_sink_tokens=4
+    n_pre, n_rec = press._resolve_protected_spans(seq_len=1024, budget=20)
+    assert n_pre == 4 and n_rec == 2
+
+    # Tight-budget clamping when combined ratios exceed 1.0
+    tight = ReasoningCurDKVPress(
+        num_sink_tokens=4,
+        prompt_anchor_ratio=0.7,
+        recent_window_ratio=0.7,
+    )
+    n_pre_t, n_rec_t = tight._resolve_protected_spans(seq_len=100, budget=20)
+    assert n_pre_t >= 4
+    assert n_pre_t + n_rec_t <= 20
+
+
+def test_ablation_presets_behavior_and_cli_overrides():
+    from experiments.reasoning_probe import build_press
+
+    torch.manual_seed(21)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 160, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim) + 0.5
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim) + 0.5
+    module = _make_dummy_module(head_dim=head_dim, layer_idx=1)
+
+    # 1. curdkv_zones_only: must match vanilla CurDKVPress relative ranking on evictable middle tokens
+    vanilla = build_press("curdkv", target_size=128, compression_interval=64, seed=42).base_press
+    zones = build_press("curdkv_zones_only", target_size=128, compression_interval=64, seed=42).base_press
+    assert isinstance(zones, ReasoningCurDKVPress)
+    assert zones.prompt_anchor_tokens == 32
+    assert zones.recent_window_size == 64
+    assert zones.score_smoothing == "none"
+    assert zones.key_weight == 1.0 and zones.value_weight == 1.0
+    assert zones.recency_decay == 0.0
+    assert zones.preserve_order is True
+
+    s_van = vanilla.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    s_zon = zones.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    mid_van_order = torch.argsort(s_van[0, 0, 32:-64])
+    mid_zon_order = torch.argsort(s_zon[0, 0, 32:-64])
+    assert torch.equal(mid_van_order, mid_zon_order)
+
+    # 2. curdkv_log_only: protects only num_sink_tokens=4, no recency decay
+    log_only = build_press("curdkv_log_only", target_size=128, compression_interval=64, seed=42).base_press
+    assert log_only.prompt_anchor_tokens == 0
+    assert log_only.recent_window_size == 0
+    assert log_only.num_sink_tokens == 4
+    assert log_only.score_smoothing == "log"
+    assert log_only.recency_decay == 0.0
+    assert log_only._resolve_protected_spans(seq_len=160, budget=128) == (4, 0)
+
+    # 3. curdkv_recency_only: decay without extra anchor/recent zones
+    rec_only = build_press("curdkv_recency_only", target_size=128, compression_interval=64, seed=42).base_press
+    assert rec_only.prompt_anchor_tokens == 0
+    assert rec_only.recent_window_size == 0
+    assert rec_only.score_smoothing == "none"
+    assert rec_only.recency_decay == 0.0005
+    assert rec_only._resolve_protected_spans(seq_len=160, budget=128) == (4, 0)
+    # Identical tokens must strictly increase in score after sink region due to decay
+    ones = torch.ones(1, 2, 40, 32)
+    s_rec = rec_only.score(module, torch.empty(1, 1, 1), ones, ones, None, {})
+    assert (s_rec[0, 0, 5:] > s_rec[0, 0, 4:-1]).all()
+
+    # 4. Proportional presets + CLI override precedence
+    prop = build_press("curdkv_prop_zones", target_size=256, compression_interval=64, seed=42).base_press
+    assert prop.prompt_anchor_ratio == 0.05
+    assert prop.recent_window_ratio == 0.12
+    assert prop.score_smoothing == "none"
+    assert prop.recency_decay == 0.0
+
+    prop_full = build_press(
+        "reasoning_curdkv_prop",
+        target_size=256,
+        compression_interval=64,
+        recency_decay=0.0,
+        preserve_order=False,
+        seed=42,
+    ).base_press
+    assert prop_full.prompt_anchor_ratio == 0.05
+    assert prop_full.recent_window_ratio == 0.12
+    assert prop_full.score_smoothing == "log"
+    assert prop_full.recency_decay == 0.0
+    assert prop_full.preserve_order is False
+
+
+def test_jsonl_checkpointing_and_resume_deduplication(tmp_path):
+    import csv
+    import json
+
+    from experiments.plot_results import _style_for
+    from experiments.reasoning_probe import load_existing_traces, parse_args, resolve_device, run_benchmark
+
+    # Verify indexed CUDA string parsing & fallback plot style for ablation methods
+    assert resolve_device("cuda:1") == torch.device("cuda:1")
+    assert _style_for("curdkv_zones_only")["color"] != _style_for("curdkv_log_only")["color"]
+    assert "color" in _style_for("custom_future_ablation")
+
+    run_name = "resume_test"
+    traces_path = tmp_path / f"{run_name}_traces.jsonl"
+
+    # Seed partial traces for smoke/0 (with a duplicate entry where the LATEST row is correct)
+    # and smoke/1 for baseline, leaving smoke/2 & smoke/3 + all curdkv_zones_only@T24 missing.
+    base_rec = {
+        "run_name": run_name,
+        "method": "baseline",
+        "target_size": 0,
+        "compression_interval": 8,
+        "sample_idx": 0,
+        "unique_id": "smoke/0",
+        "level": 1,
+        "subject": "Algebra",
+        "gold_answer": "55",
+        "prompt_tokens": 20,
+        "generated_tokens": 16,
+        "final_kv_len": 36,
+        "hit_max_tokens": False,
+        "elapsed_s": 0.1,
+        "tokens_per_sec": 160.0,
+        "peak_mem_mb": 10.0,
+        "has_boxed": False,
+        "extracted_answer": None,
+        "is_correct": False,
+        "repetition_loop": False,
+        "truncated": False,
+        "silent_collapse": True,
+        "outcome": "silent_collapse",
+        "unique_4gram_ratio": 0.9,
+        "max_8gram_repeats": 1,
+        "tail_loop_detected": False,
+        "generated_text_preview": "stale row",
+    }
+    newer_smoke0 = {
+        **base_rec,
+        "has_boxed": True,
+        "extracted_answer": "55",
+        "is_correct": True,
+        "silent_collapse": False,
+        "outcome": "correct",
+        "generated_text_preview": "latest row \\boxed{55}",
+    }
+    smoke1 = {
+        **base_rec,
+        "sample_idx": 1,
+        "unique_id": "smoke/1",
+        "gold_answer": "5",
+        "has_boxed": True,
+        "extracted_answer": "5",
+        "is_correct": True,
+        "silent_collapse": False,
+        "outcome": "correct",
+        "generated_text_preview": "existing smoke1 \\boxed{5}",
+    }
+    traces_path.write_text(
+        "\n".join([json.dumps(base_rec), json.dumps(newer_smoke0), json.dumps(smoke1)]) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = load_existing_traces(traces_path)
+    assert len(loaded) == 2
+    assert loaded[("baseline", 0, "smoke/0")]["outcome"] == "correct"
+    assert loaded[("baseline", 0, "smoke/0")]["generated_text_preview"] == "latest row \\boxed{55}"
+
+    args = parse_args(
+        [
+            "--tiny-mock-model",
+            "--device",
+            "cpu",
+            "--methods",
+            "baseline",
+            "curdkv_zones_only",
+            "--target-sizes",
+            "24",
+            "--compression-interval",
+            "8",
+            "--max-new-tokens",
+            "16",
+            "--num-samples",
+            "4",
+            "--output-dir",
+            str(tmp_path),
+            "--run-name",
+            run_name,
+            "--resume",
+        ]
+    )
+    payload = run_benchmark(args)
+
+    # Original file had 3 lines (2 unique baseline samples); resume should append ONLY the
+    # 2 missing baseline samples + 4 curdkv_zones_only@T24 samples = 6 new lines (9 total).
+    raw_lines = [l for l in traces_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(raw_lines) == 3 + 2 + 4
+
+    final_dedup = load_existing_traces(traces_path)
+    assert len(final_dedup) == 8
+    # Confirm resumed latest smoke/0 was preserved and not overwritten
+    assert final_dedup[("baseline", 0, "smoke/0")]["outcome"] == "correct"
+    assert final_dedup[("baseline", 0, "smoke/1")]["outcome"] == "correct"
+
+    # Confirm _summary.json and _summary.csv reflect combined deduplicated results (4 samples each)
+    summary_json = json.loads((tmp_path / f"{run_name}_summary.json").read_text(encoding="utf-8"))
+    assert len(summary_json["results"]) == 2
+    base_summary = next(r for r in summary_json["results"] if r["method"] == "baseline")
+    zones_summary = next(r for r in summary_json["results"] if r["method"] == "curdkv_zones_only")
+    assert base_summary["num_samples"] == 4
+    assert base_summary["accuracy"] == 0.5  # 2 resumed correct + 2 random tiny-mock
+    assert zones_summary["num_samples"] == 4
+    assert payload["results"] == summary_json["results"]
+
+    with (tmp_path / f"{run_name}_summary.csv").open("r", encoding="utf-8") as fp:
+        csv_rows = list(csv.DictReader(fp))
+    assert len(csv_rows) == 2
+    assert {r["method"] for r in csv_rows} == {"baseline", "curdkv_zones_only"}
+
+
+def test_curdkv_stochastic_projection_resampling_and_rng_isolation():
+    from experiments.plot_results import METHOD_STYLES
+    from experiments.reasoning_probe import build_press
+
+    torch.manual_seed(123)
+    keys = torch.randn(1, 2, 64, 32)
+    values = torch.randn(1, 2, 64, 32)
+    module = _make_dummy_module(head_dim=32, layer_idx=4)
+
+    # 1. resample_projection=True produces distinct G_t across consecutive calls
+    #    and never mutates the global PyTorch RNG state.
+    stoch_a = CurDKVPress(compression_ratio=0.5, projection_dim=20, seed=42, resample_projection=True)
+    global_rng_before = torch.random.get_rng_state().clone()
+
+    g0_a = stoch_a._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    g1_a = stoch_a._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    g2_a = stoch_a._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    assert not torch.equal(g0_a, g1_a)
+    assert not torch.equal(g1_a, g2_a)
+    assert len(stoch_a._proj_cache) == 0
+
+    s0_a = stoch_a.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    s1_a = stoch_a.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert not torch.allclose(s0_a, s1_a)
+    assert torch.equal(global_rng_before, torch.random.get_rng_state())
+
+    # 2. Two fresh instances with the same seed produce identical G_t and score sequences
+    stoch_b = CurDKVPress(compression_ratio=0.5, projection_dim=20, seed=42, resample_projection=True)
+    g0_b = stoch_b._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    g1_b = stoch_b._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    g2_b = stoch_b._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    assert torch.equal(g0_a, g0_b)
+    assert torch.equal(g1_a, g1_b)
+    assert torch.equal(g2_a, g2_b)
+
+    s0_b = stoch_b.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    s1_b = stoch_b.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert torch.equal(s0_a, s0_b)
+    assert torch.equal(s1_a, s1_b)
+
+    # 3. Unseeded resample_projection=True also does not mutate global RNG state
+    stoch_unseeded = CurDKVPress(compression_ratio=0.5, projection_dim=20, seed=None, resample_projection=True)
+    rng_before_unseeded = torch.random.get_rng_state().clone()
+    _ = stoch_unseeded.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert torch.equal(rng_before_unseeded, torch.random.get_rng_state())
+
+    # 4. resample_projection=False preserves exact deterministic _proj_cache reuse
+    det = CurDKVPress(compression_ratio=0.5, projection_dim=20, seed=42, resample_projection=False)
+    gd0 = det._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    gd1 = det._sample_projection_matrix(32, torch.device("cpu"), torch.float32, layer_idx=4)
+    assert gd0 is gd1
+    assert len(det._proj_cache) == 1
+
+    # 5. Preset registration & plot style label
+    preset = build_press(
+        "curdkv_stochastic",
+        target_size=256,
+        compression_interval=128,
+        projection_dim=20,
+        num_sink_tokens=4,
+        preserve_order=True,
+        seed=42,
+    ).base_press
+    assert type(preset) is CurDKVPress
+    assert preset.resample_projection is True
+    assert preset.preserve_order is True
+    assert preset.projection_dim == 20
+    assert preset.num_sink_tokens == 4
+    assert METHOD_STYLES["curdkv_stochastic"]["label"] == "CurDKV (resampled G_t)"
 

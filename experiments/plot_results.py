@@ -28,18 +28,32 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 METHOD_STYLES: dict[str, dict[str, Any]] = {
     "baseline": {"label": "Baseline (Full KV)", "color": "#2b2d42", "marker": "s", "ls": "--"},
     "curdkv": {"label": "CurDKV (Vanilla)", "color": "#d62828", "marker": "o", "ls": "-"},
+    "curdkv_stochastic": {"label": "CurDKV (resampled G_t)", "color": "#ff6b6b", "marker": "p", "ls": "--"},
     "reasoning_curdkv": {"label": "ReasoningCurDKV (Ours)", "color": "#0077b6", "marker": "D", "ls": "-"},
+    "curdkv_zones_only": {"label": "CurDKV + Zones Only", "color": "#2a9d8f", "marker": "P", "ls": "-"},
+    "curdkv_log_only": {"label": "CurDKV + Log Only", "color": "#e76f51", "marker": "X", "ls": "-."},
+    "curdkv_recency_only": {"label": "CurDKV + Recency Only", "color": "#b56576", "marker": "h", "ls": ":"},
+    "curdkv_prop_zones": {"label": "CurDKV + Prop. Zones", "color": "#118ab2", "marker": "*", "ls": "-"},
+    "reasoning_curdkv_prop": {"label": "ReasoningCurDKV (Prop.)", "color": "#073b4c", "marker": "d", "ls": "-"},
     "streaming_llm": {"label": "StreamingLLM", "color": "#f77f00", "marker": "^", "ls": "-."},
     "knorm": {"label": "KnormPress", "color": "#6a4c93", "marker": "v", "ls": ":"},
     "random": {"label": "RandomPress", "color": "#8d99ae", "marker": "x", "ls": ":"},
 }
 
+_FALLBACK_COLORS = ["#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd", "#8c564b", "#e377c2", "#17becf"]
+_FALLBACK_MARKERS = ["o", "s", "^", "v", "D", "P", "X"]
+
 
 def _style_for(method: str) -> dict[str, Any]:
-    return METHOD_STYLES.get(
-        method,
-        {"label": method, "color": "#457b9d", "marker": "o", "ls": "-"},
-    )
+    if method in METHOD_STYLES:
+        return METHOD_STYLES[method]
+    idx = sum(ord(ch) for ch in method)
+    return {
+        "label": method.replace("_", " "),
+        "color": _FALLBACK_COLORS[idx % len(_FALLBACK_COLORS)],
+        "marker": _FALLBACK_MARKERS[idx % len(_FALLBACK_MARKERS)],
+        "ls": "-",
+    }
 
 
 def load_run_artifacts(results_dir: Path, run_name: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:

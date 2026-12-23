@@ -79,6 +79,10 @@ class CurDKVPress(ScorerPress):
         Sort selected token indices chronologically before gathering keys and values
         so multi-round ``DecodingPress`` preserves prefix/sequence alignment. Set
         ``False`` to ablate against unsorted ``ScorerPress`` top-k gathering.
+    resample_projection : bool, default=False
+        If True, bypass ``_proj_cache`` and sample a fresh Gaussian projection matrix
+        :math:`G_t` on every eviction call using a dedicated per-layer ``torch.Generator``
+        (VaSE-inspired stochastic projection ablation; never mutates global RNG state).
     eps : float, default=1e-8
         Numerical stability epsilon for normalization denominators.
     """
@@ -92,8 +96,12 @@ class CurDKVPress(ScorerPress):
     local_window_size: int = 16
     seed: int | None = None
     preserve_order: bool = True
+    resample_projection: bool = False
     eps: float = 1e-8
     _proj_cache: dict[tuple[int, int | None, torch.device, torch.dtype], torch.Tensor] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _step_generators: dict[int | None, torch.Generator] = field(
         default_factory=dict, init=False, repr=False
     )
 
@@ -111,6 +119,19 @@ class CurDKVPress(ScorerPress):
                 "Choose from 'kv_product', 'key', 'value', or 'kv_avg'."
             )
 
+    def _get_step_generator(self, layer_idx: int | None) -> torch.Generator:
+        """Return a dedicated per-layer CPU generator without touching global PyTorch RNG."""
+        gen = self._step_generators.get(layer_idx)
+        if gen is None:
+            gen = torch.Generator(device="cpu")
+            if self.seed is not None:
+                seed_offset = 0 if layer_idx is None else int(layer_idx) * 1009
+                gen.manual_seed(self.seed + seed_offset)
+            else:
+                gen.seed()
+            self._step_generators[layer_idx] = gen
+        return gen
+
     def _sample_projection_matrix(
         self,
         head_dim: int,
@@ -121,6 +142,13 @@ class CurDKVPress(ScorerPress):
         """Sample (or fetch cached) Gaussian projection matrix G ~ N(0, 1/r) of shape (head_dim, r)."""
         r = self.projection_dim
         scale = 1.0 / math.sqrt(r)
+        if self.resample_projection:
+            # Always sample a fresh G_t from this press's dedicated per-layer CPU generator
+            # and move to target device for cross-backend (CPU/MPS/CUDA) determinism without
+            # mutating the global PyTorch RNG state.
+            gen = self._get_step_generator(layer_idx)
+            return (torch.randn((head_dim, r), generator=gen, dtype=dtype) * scale).to(device=device)
+
         if self.seed is not None:
             cache_key = (head_dim, layer_idx, device, dtype)
             cached = self._proj_cache.get(cache_key)
@@ -287,10 +315,20 @@ class ReasoningCurDKVPress(CurDKVPress):
     ----------
     prompt_anchor_tokens : int, default=32
         Number of prefix tokens (including ``num_sink_tokens``) protected to retain
-        both attention sinks and core problem specification.
+        both attention sinks and core problem specification. Ignored when
+        ``prompt_anchor_ratio`` is set.
     recent_window_size : int, default=64
         Number of most recent tokens at the tail of the cache protected to preserve
-        active chain-of-thought coherence and prevent repetition loops.
+        active chain-of-thought coherence and prevent repetition loops. Ignored when
+        ``recent_window_ratio`` is set.
+    prompt_anchor_ratio : float | None, default=None
+        Optional budget-proportional fraction in ``[0.0, 1.0]`` for prefix protection.
+        When set, overrides ``prompt_anchor_tokens`` as
+        ``max(num_sink_tokens, round(effective_budget * prompt_anchor_ratio))``.
+    recent_window_ratio : float | None, default=None
+        Optional budget-proportional fraction in ``[0.0, 1.0]`` for tail protection.
+        When set, overrides ``recent_window_size`` as
+        ``round(effective_budget * recent_window_ratio)``.
     score_smoothing : {"log", "sqrt", "none"}, default="log"
         Nonlinearity applied to mean-normalized leverage scores to tame outlier spikes.
     value_weight : float, default=0.6
@@ -304,6 +342,8 @@ class ReasoningCurDKVPress(CurDKVPress):
 
     prompt_anchor_tokens: int = 32
     recent_window_size: int = 64
+    prompt_anchor_ratio: float | None = None
+    recent_window_ratio: float | None = None
     score_smoothing: SmoothingType = "log"
     value_weight: float = 0.6
     key_weight: float = 0.4
@@ -315,6 +355,10 @@ class ReasoningCurDKVPress(CurDKVPress):
             raise ValueError(f"prompt_anchor_tokens must be >= 0, got {self.prompt_anchor_tokens}")
         if self.recent_window_size < 0:
             raise ValueError(f"recent_window_size must be >= 0, got {self.recent_window_size}")
+        if self.prompt_anchor_ratio is not None and not (0.0 <= self.prompt_anchor_ratio <= 1.0):
+            raise ValueError(f"prompt_anchor_ratio must be in [0.0, 1.0], got {self.prompt_anchor_ratio}")
+        if self.recent_window_ratio is not None and not (0.0 <= self.recent_window_ratio <= 1.0):
+            raise ValueError(f"recent_window_ratio must be in [0.0, 1.0], got {self.recent_window_ratio}")
         if self.score_smoothing not in ("log", "sqrt", "none"):
             raise ValueError(
                 f"Unknown score_smoothing={self.score_smoothing!r}. "
@@ -339,8 +383,18 @@ class ReasoningCurDKVPress(CurDKVPress):
         if effective_budget == 0:
             return 0, 0
 
-        desired_prefix = max(self.num_sink_tokens, self.prompt_anchor_tokens)
-        desired_recent = self.recent_window_size
+        if self.prompt_anchor_ratio is not None:
+            desired_prefix = max(
+                self.num_sink_tokens,
+                int(round(effective_budget * self.prompt_anchor_ratio)),
+            )
+        else:
+            desired_prefix = max(self.num_sink_tokens, self.prompt_anchor_tokens)
+
+        if self.recent_window_ratio is not None:
+            desired_recent = int(round(effective_budget * self.recent_window_ratio))
+        else:
+            desired_recent = self.recent_window_size
 
         if desired_prefix + desired_recent <= effective_budget:
             return desired_prefix, desired_recent

@@ -70,12 +70,17 @@ except Exception:
 
 
 def resolve_device(requested: str = "auto") -> torch.device:
-    """Select best available accelerator or honor explicit user request."""
-    req = requested.lower()
+    """Select best available accelerator or honor explicit user request (e.g., ``cuda:0``, ``cuda:1``)."""
+    req = requested.strip().lower()
     if req != "auto":
-        return torch.device(req)
+        dev = torch.device(req)
+        if dev.type not in ("cuda", "mps", "cpu"):
+            raise ValueError(f"Unsupported device={requested!r}. Use auto, cuda, cuda:<idx>, mps, or cpu.")
+        if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+            dev = torch.device("cuda", torch.cuda.current_device())
+        return dev
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        return torch.device("cuda", torch.cuda.current_device())
     if torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
@@ -117,23 +122,31 @@ def clear_device_cache(device: torch.device) -> None:
 
 
 class DeviceProfiler:
-    """Guarded wall-clock timer & peak memory tracker for CUDA, MPS, and CPU."""
+    """Guarded wall-clock timer & peak memory tracker for CUDA (including indexed cuda:N), MPS, and CPU."""
 
     def __init__(self, device: torch.device):
         self.device = device
         self.elapsed_s: float = 0.0
         self.peak_mem_mb: float = 0.0
         self._start_time: float = 0.0
+        self._cuda_device: torch.device | None = None
         self._cuda_start = None
         self._cuda_end = None
 
+    def _resolved_cuda_device(self) -> torch.device:
+        if self.device.index is not None:
+            return self.device
+        return torch.device("cuda", torch.cuda.current_device())
+
     def __enter__(self) -> "DeviceProfiler":
         if self.device.type == "cuda" and torch.cuda.is_available():
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            self._cuda_start = torch.cuda.Event(enable_timing=True)
-            self._cuda_end = torch.cuda.Event(enable_timing=True)
-            self._cuda_start.record()
+            self._cuda_device = self._resolved_cuda_device()
+            torch.cuda.synchronize(self._cuda_device)
+            torch.cuda.reset_peak_memory_stats(self._cuda_device)
+            with torch.cuda.device(self._cuda_device):
+                self._cuda_start = torch.cuda.Event(enable_timing=True)
+                self._cuda_end = torch.cuda.Event(enable_timing=True)
+                self._cuda_start.record()
         elif self.device.type == "mps" and hasattr(torch, "mps"):
             torch.mps.synchronize()
             self._start_time = time.perf_counter()
@@ -142,11 +155,17 @@ class DeviceProfiler:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if self.device.type == "cuda" and torch.cuda.is_available() and self._cuda_start is not None:
-            self._cuda_end.record()
-            torch.cuda.synchronize()
+        if (
+            self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and self._cuda_start is not None
+            and self._cuda_device is not None
+        ):
+            with torch.cuda.device(self._cuda_device):
+                self._cuda_end.record()
+            torch.cuda.synchronize(self._cuda_device)
             self.elapsed_s = self._cuda_start.elapsed_time(self._cuda_end) / 1000.0
-            self.peak_mem_mb = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+            self.peak_mem_mb = torch.cuda.max_memory_allocated(self._cuda_device) / (1024.0 * 1024.0)
         elif self.device.type == "mps" and hasattr(torch, "mps"):
             torch.mps.synchronize()
             self.elapsed_s = time.perf_counter() - self._start_time
@@ -167,6 +186,71 @@ class DeviceProfiler:
 # ---------------------------------------------------------------------------
 
 
+# Isolated ablation presets for ReasoningCurDKVPress (all respect preserve_order & CLI overrides)
+REASONING_CURDKV_PRESETS: dict[str, dict[str, Any]] = {
+    "reasoning_curdkv": {
+        "prompt_anchor_tokens": 32,
+        "recent_window_size": 64,
+        "prompt_anchor_ratio": None,
+        "recent_window_ratio": None,
+        "score_smoothing": "log",
+        "key_weight": 0.4,
+        "value_weight": 0.6,
+        "recency_decay": 0.0005,
+    },
+    "curdkv_zones_only": {
+        "prompt_anchor_tokens": 32,
+        "recent_window_size": 64,
+        "prompt_anchor_ratio": None,
+        "recent_window_ratio": None,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0,
+    },
+    "curdkv_log_only": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": None,
+        "recent_window_ratio": None,
+        "score_smoothing": "log",
+        "key_weight": 0.4,
+        "value_weight": 0.6,
+        "recency_decay": 0.0,
+    },
+    "curdkv_recency_only": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": None,
+        "recent_window_ratio": None,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0005,
+    },
+    "curdkv_prop_zones": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": 0.05,
+        "recent_window_ratio": 0.12,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0,
+    },
+    "reasoning_curdkv_prop": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": 0.05,
+        "recent_window_ratio": 0.12,
+        "score_smoothing": "log",
+        "key_weight": 0.4,
+        "value_weight": 0.6,
+        "recency_decay": 0.0005,
+    },
+}
+
+
 def build_press(
     method: str,
     *,
@@ -175,16 +259,22 @@ def build_press(
     hidden_states_buffer_size: int = 0,
     projection_dim: int = 20,
     num_sink_tokens: int = 4,
-    prompt_anchor_tokens: int = 32,
-    recent_window_size: int = 64,
-    score_smoothing: str = "log",
-    value_weight: float = 0.6,
-    key_weight: float = 0.4,
-    recency_decay: float = 0.0005,
+    prompt_anchor_tokens: int | None = None,
+    recent_window_size: int | None = None,
+    prompt_anchor_ratio: float | None = None,
+    recent_window_ratio: float | None = None,
+    score_smoothing: str | None = None,
+    value_weight: float | None = None,
+    key_weight: float | None = None,
+    recency_decay: float | None = None,
     preserve_order: bool = True,
     seed: int = 42,
 ):
-    """Construct a decoding-phase press (or ``None`` for uncompressed baseline)."""
+    """Construct a decoding-phase press (or ``None`` for uncompressed baseline).
+
+    For ``reasoning_curdkv`` and its isolated ablation presets, optional keyword
+    arguments override preset defaults only when explicitly provided (not ``None``).
+    """
     name = method.lower()
     if name == "baseline":
         return None
@@ -196,18 +286,53 @@ def build_press(
             leverage_type="kv_product",
             use_random_projection=True,
             preserve_order=preserve_order,
+            resample_projection=False,
             seed=seed,
         )
-    elif name == "reasoning_curdkv":
+    elif name == "curdkv_stochastic":
+        base = CurDKVPress(
+            projection_dim=projection_dim,
+            num_sink_tokens=num_sink_tokens,
+            leverage_type="kv_product",
+            use_random_projection=True,
+            preserve_order=preserve_order,
+            resample_projection=True,
+            seed=seed,
+        )
+    elif name in REASONING_CURDKV_PRESETS:
+        cfg = dict(REASONING_CURDKV_PRESETS[name])
+        if prompt_anchor_tokens is not None:
+            cfg["prompt_anchor_tokens"] = prompt_anchor_tokens
+            if prompt_anchor_ratio is None:
+                cfg["prompt_anchor_ratio"] = None
+        if recent_window_size is not None:
+            cfg["recent_window_size"] = recent_window_size
+            if recent_window_ratio is None:
+                cfg["recent_window_ratio"] = None
+        if prompt_anchor_ratio is not None:
+            cfg["prompt_anchor_ratio"] = prompt_anchor_ratio
+        if recent_window_ratio is not None:
+            cfg["recent_window_ratio"] = recent_window_ratio
+        if score_smoothing is not None:
+            cfg["score_smoothing"] = score_smoothing
+        if value_weight is not None:
+            cfg["value_weight"] = value_weight
+        if key_weight is not None:
+            cfg["key_weight"] = key_weight
+        if recency_decay is not None:
+            cfg["recency_decay"] = recency_decay
+
         base = ReasoningCurDKVPress(
             projection_dim=projection_dim,
             num_sink_tokens=num_sink_tokens,
-            prompt_anchor_tokens=prompt_anchor_tokens,
-            recent_window_size=recent_window_size,
-            score_smoothing=score_smoothing,  # type: ignore[arg-type]
-            value_weight=value_weight,
-            key_weight=key_weight,
-            recency_decay=recency_decay,
+            prompt_anchor_tokens=cfg["prompt_anchor_tokens"],
+            recent_window_size=cfg["recent_window_size"],
+            prompt_anchor_ratio=cfg["prompt_anchor_ratio"],
+            recent_window_ratio=cfg["recent_window_ratio"],
+            score_smoothing=cfg["score_smoothing"],  # type: ignore[arg-type]
+            value_weight=cfg["value_weight"],
+            key_weight=cfg["key_weight"],
+            recency_decay=cfg["recency_decay"],
             preserve_order=preserve_order,
             seed=seed,
         )
@@ -218,9 +343,10 @@ def build_press(
     elif name == "random":
         base = RandomPress(seed=seed)
     else:
-        raise ValueError(
-            f"Unknown method={method!r}. Choose from: baseline, curdkv, reasoning_curdkv, knorm, streaming_llm, random."
+        valid = ", ".join(
+            ["baseline", "curdkv", "curdkv_stochastic", *REASONING_CURDKV_PRESETS.keys(), "knorm", "streaming_llm", "random"]
         )
+        raise ValueError(f"Unknown method={method!r}. Choose from: {valid}.")
 
     return DecodingPress(
         base_press=base,
@@ -539,9 +665,10 @@ def load_model_and_tokenizer(
     dtype: torch.dtype,
     *,
     load_in_4bit: bool = False,
+    multi_gpu: bool = False,
     tiny_mock_model: bool = False,
 ):
-    """Load HF model with ``attn_implementation="sdpa"`` and guarded CUDA-only 4-bit option."""
+    """Load HF model with ``attn_implementation="sdpa"``, single-GPU default, and guarded CUDA-only 4-bit/multi-GPU."""
     if tiny_mock_model:
         torch.manual_seed(0)
         cfg = Qwen2Config(
@@ -566,6 +693,10 @@ def load_model_and_tokenizer(
         "low_cpu_mem_usage": True,
     }
 
+    use_auto_shard = bool(multi_gpu and device.type == "cuda" and torch.cuda.device_count() > 1)
+    if multi_gpu and not use_auto_shard:
+        print(f"[warn] --multi-gpu requested but only running single device={device}; ignoring.", flush=True)
+
     if load_in_4bit:
         if device.type == "cuda":
             try:
@@ -577,17 +708,19 @@ def load_model_and_tokenizer(
                     bnb_4bit_quant_type="nf4",
                     bnb_4bit_use_double_quant=True,
                 )
-                load_kwargs["device_map"] = "auto"
+                # Gate device_map="auto" strictly on --multi-gpu; keep 4-bit on single target GPU otherwise
+                load_kwargs["device_map"] = "auto" if use_auto_shard else {"": device}
             except Exception as exc:
-                print(f"[warn] bitsandbytes 4-bit unavailable ({exc}); falling back to {dtype}.")
+                print(f"[warn] bitsandbytes 4-bit unavailable ({exc}); falling back to {dtype}.", flush=True)
                 load_kwargs["dtype"] = dtype
+                if use_auto_shard:
+                    load_kwargs["device_map"] = "auto"
         else:
-            print(f"[warn] --load-in-4bit is CUDA-only; ignoring on device={device.type}.")
+            print(f"[warn] --load-in-4bit is CUDA-only; ignoring on device={device.type}.", flush=True)
             load_kwargs["dtype"] = dtype
     else:
         load_kwargs["dtype"] = dtype
-        if device.type == "cuda" and torch.cuda.device_count() > 1:
-            # Automatically shards across Kaggle 2x T4 when helpful
+        if use_auto_shard:
             load_kwargs["device_map"] = "auto"
 
     try:
@@ -602,6 +735,118 @@ def load_model_and_tokenizer(
         model = model.to(device)
     model.eval()
     return model, tokenizer
+
+
+# ---------------------------------------------------------------------------
+# Checkpointing, resume, and summary aggregation helpers
+# ---------------------------------------------------------------------------
+
+
+def load_existing_traces(traces_path: Path) -> dict[tuple[str, int, str], dict[str, Any]]:
+    """Load existing JSONL traces, deduplicating by ``(method, target_size, unique_id)`` keeping latest."""
+    deduped: dict[tuple[str, int, str], dict[str, Any]] = {}
+    if not traces_path.exists():
+        return deduped
+    with traces_path.open("r", encoding="utf-8") as fp:
+        for line_no, raw_line in enumerate(fp, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                print(f"[warn] Ignoring truncated/invalid JSONL line {line_no} in {traces_path}", flush=True)
+                continue
+            key = (str(rec["method"]).lower(), int(rec["target_size"]), str(rec["unique_id"]))
+            deduped[key] = rec
+    return deduped
+
+
+def summarize_config_records(
+    records: list[dict[str, Any]],
+    *,
+    run_name: str,
+    model_name: str,
+    device_str: str,
+    dtype_str: str,
+    method: str,
+    target_size: int,
+    compression_interval: int,
+) -> dict[str, Any]:
+    """Compute mutually exclusive outcome rates and efficiency statistics for one ``(method, target_size)``."""
+    n = max(1, len(records))
+    return {
+        "run_name": run_name,
+        "model": model_name,
+        "device": device_str,
+        "dtype": dtype_str,
+        "method": method,
+        "target_size": target_size,
+        "compression_interval": compression_interval,
+        "num_samples": len(records),
+        "accuracy": round(sum(r["outcome"] == "correct" for r in records) / n, 4),
+        "wrong_answer_rate": round(sum(r["outcome"] == "wrong_answer" for r in records) / n, 4),
+        "repetition_loop_rate": round(sum(r["outcome"] == "repetition_loop" for r in records) / n, 4),
+        "truncated_rate": round(sum(r["outcome"] == "truncated" for r in records) / n, 4),
+        "silent_collapse_rate": round(sum(r["outcome"] == "silent_collapse" for r in records) / n, 4),
+        "tail_loop_rate": round(sum(r.get("tail_loop_detected", False) for r in records) / n, 4),
+        "boxed_rate": round(sum(r.get("has_boxed", False) for r in records) / n, 4),
+        "avg_generated_tokens": round(sum(r["generated_tokens"] for r in records) / n, 1),
+        "avg_final_kv_len": round(sum(r["final_kv_len"] for r in records) / n, 1),
+        "avg_unique_4gram_ratio": round(sum(r["unique_4gram_ratio"] for r in records) / n, 4),
+        "avg_tokens_per_sec": round(sum(r["tokens_per_sec"] for r in records) / n, 2),
+        "avg_peak_mem_mb": round(sum(r["peak_mem_mb"] for r in records) / n, 2),
+    }
+
+
+def write_combined_summaries(
+    records_by_key: dict[tuple[str, int, str], dict[str, Any]],
+    ordered_configs: list[tuple[str, int]],
+    *,
+    summary_json_path: Path,
+    summary_csv_path: Path,
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    """Recompute and save ``_summary.json`` and ``_summary.csv`` from all deduplicated traces."""
+    grouped: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for (method, target_size, _uid), rec in records_by_key.items():
+        grouped.setdefault((method, target_size), []).append(rec)
+
+    # Preserve requested sweep order first, then append any extra configs already present in resumed JSONL
+    config_order: list[tuple[str, int]] = []
+    for cfg in ordered_configs:
+        if cfg in grouped and cfg not in config_order:
+            config_order.append(cfg)
+    for cfg in grouped:
+        if cfg not in config_order:
+            config_order.append(cfg)
+
+    summary_rows: list[dict[str, Any]] = []
+    for method, target_size in config_order:
+        recs = grouped[(method, target_size)]
+        interval = int(recs[-1].get("compression_interval", metadata["compression_interval"]))
+        summary_rows.append(
+            summarize_config_records(
+                recs,
+                run_name=metadata["run_name"],
+                model_name=metadata["model"],
+                device_str=metadata["device"],
+                dtype_str=metadata["dtype"],
+                method=method,
+                target_size=target_size,
+                compression_interval=interval,
+            )
+        )
+
+    payload = {"metadata": metadata, "results": summary_rows}
+    summary_json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    if summary_rows:
+        with summary_csv_path.open("w", newline="", encoding="utf-8") as csv_fp:
+            writer = csv.DictWriter(csv_fp, fieldnames=list(summary_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(summary_rows)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -624,13 +869,17 @@ def extract_final_kv_len(past_key_values) -> int:
 
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     device = resolve_device(args.device)
+    if device.type == "cuda" and torch.cuda.is_available() and device.index is not None:
+        torch.cuda.set_device(device)
     dtype = resolve_dtype(device, args.dtype)
     results_dir = Path(args.output_dir)
     results_dir.mkdir(parents=True, exist_ok=True)
 
+    model_label = "tiny-mock" if args.tiny_mock_model else args.model
     print(
-        f"[info] Device={device} | Dtype={dtype} | Attn=sdpa | "
-        f"Model={'tiny-mock' if args.tiny_mock_model else args.model}"
+        f"[info] Device={device} | Dtype={dtype} | Attn=sdpa | MultiGPU={args.multi_gpu} | "
+        f"Resume={args.resume} | Model={model_label}",
+        flush=True,
     )
 
     model, tokenizer = load_model_and_tokenizer(
@@ -638,6 +887,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         device=device,
         dtype=dtype,
         load_in_4bit=args.load_in_4bit,
+        multi_gpu=args.multi_gpu,
         tiny_mock_model=args.tiny_mock_model,
     )
 
@@ -648,7 +898,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         levels=levels,
         use_smoke_problems=(args.smoke_test or args.tiny_mock_model),
     )
-    print(f"[info] Loaded {len(problems)} Math500 problems.")
+    print(f"[info] Loaded {len(problems)} Math500 problems.", flush=True)
 
     # Build (method, target_size) sweep configs; baseline only runs once with target_size=0
     configs: list[tuple[str, int]] = []
@@ -660,15 +910,44 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 configs.append((method.lower(), int(t_size)))
 
     traces_path = results_dir / f"{args.run_name}_traces.jsonl"
-    summary_rows: list[dict[str, Any]] = []
+    summary_json_path = results_dir / f"{args.run_name}_summary.json"
+    summary_csv_path = results_dir / f"{args.run_name}_summary.csv"
 
-    # Resolve model input device (supports multi-GPU device_map="auto" e.g. Kaggle 2x T4)
+    metadata = {
+        "run_name": args.run_name,
+        "model": model_label,
+        "device": str(device),
+        "dtype": str(dtype),
+        "attn_implementation": "sdpa",
+        "max_new_tokens": args.max_new_tokens,
+        "do_sample": bool(args.do_sample and args.temperature > 0.0),
+        "temperature": args.temperature if args.do_sample else 0.0,
+        "top_p": args.top_p if args.do_sample else 1.0,
+        "preserve_order": not args.no_preserve_order,
+        "compression_interval": args.compression_interval,
+        "num_samples": len(problems),
+        "seed": args.seed,
+    }
+
+    records_by_key: dict[tuple[str, int, str], dict[str, Any]] = {}
+    if args.resume and traces_path.exists():
+        records_by_key = load_existing_traces(traces_path)
+        print(
+            f"[info] Resuming from {traces_path}: loaded {len(records_by_key)} deduplicated completed traces.",
+            flush=True,
+        )
+
+    # Resolve model input device (supports single indexed GPU and multi-GPU device_map="auto")
     input_device = next(model.parameters()).device
+    open_mode = "a" if args.resume else "w"
 
-    with traces_path.open("w", encoding="utf-8") as trace_fp:
+    with traces_path.open(open_mode, encoding="utf-8") as trace_fp:
         for method, target_size in configs:
             label = f"{method}" if method == "baseline" else f"{method}@T{target_size}"
-            print(f"\n=== Running {label} (interval={args.compression_interval}, max_new={args.max_new_tokens}) ===")
+            print(
+                f"\n=== Running {label} (interval={args.compression_interval}, max_new={args.max_new_tokens}) ===",
+                flush=True,
+            )
 
             press = build_press(
                 method,
@@ -679,6 +958,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 num_sink_tokens=args.num_sink_tokens,
                 prompt_anchor_tokens=args.prompt_anchor_tokens,
                 recent_window_size=args.recent_window_size,
+                prompt_anchor_ratio=args.prompt_anchor_ratio,
+                recent_window_ratio=args.recent_window_ratio,
                 score_smoothing=args.score_smoothing,
                 value_weight=args.value_weight,
                 key_weight=args.key_weight,
@@ -705,8 +986,22 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     model.generation_config.temperature = None
                     model.generation_config.top_p = None
 
-            records: list[dict[str, Any]] = []
+            cfg_records: list[dict[str, Any]] = []
             for idx, item in enumerate(problems):
+                uid = str(item.get("unique_id", f"math500/{idx}"))
+                rec_key = (method, target_size, uid)
+
+                if args.resume and rec_key in records_by_key:
+                    existing = records_by_key[rec_key]
+                    cfg_records.append(existing)
+                    print(
+                        f"  [{idx + 1}/{len(problems)}] {uid} | [resumed] "
+                        f"outcome={existing['outcome']:15s} | gen={existing['generated_tokens']:4d} tok | "
+                        f"kv={existing['final_kv_len']:4d}",
+                        flush=True,
+                    )
+                    continue
+
                 prompt = format_math_prompt(tokenizer, item["problem"])
                 encoded = tokenizer(prompt, return_tensors="pt")
                 input_ids = encoded["input_ids"].to(input_device)
@@ -746,7 +1041,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     "target_size": target_size,
                     "compression_interval": args.compression_interval,
                     "sample_idx": idx,
-                    "unique_id": item.get("unique_id", f"math500/{idx}"),
+                    "unique_id": uid,
                     "level": item.get("level", None),
                     "subject": item.get("subject", None),
                     "gold_answer": str(item["answer"]),
@@ -760,41 +1055,29 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     **asdict(diag),
                     "generated_text_preview": gen_text[:400],
                 }
-                records.append(record)
+                cfg_records.append(record)
+                records_by_key[rec_key] = record
                 trace_fp.write(json.dumps(record) + "\n")
                 trace_fp.flush()
 
                 print(
-                    f"  [{idx + 1}/{len(problems)}] {record['unique_id']} | "
+                    f"  [{idx + 1}/{len(problems)}] {uid} | "
                     f"outcome={diag.outcome:15s} | gen={len(gen_ids):4d} tok | "
                     f"kv={final_kv_len:4d} | uniq4={diag.unique_4gram_ratio:.2f} | "
-                    f"{tok_per_s:5.1f} tok/s"
+                    f"{tok_per_s:5.1f} tok/s",
+                    flush=True,
                 )
 
-            n = max(1, len(records))
-            summary = {
-                "run_name": args.run_name,
-                "model": "tiny-mock" if args.tiny_mock_model else args.model,
-                "device": str(device),
-                "dtype": str(dtype),
-                "method": method,
-                "target_size": target_size,
-                "compression_interval": args.compression_interval,
-                "num_samples": len(records),
-                "accuracy": round(sum(r["outcome"] == "correct" for r in records) / n, 4),
-                "wrong_answer_rate": round(sum(r["outcome"] == "wrong_answer" for r in records) / n, 4),
-                "repetition_loop_rate": round(sum(r["outcome"] == "repetition_loop" for r in records) / n, 4),
-                "truncated_rate": round(sum(r["outcome"] == "truncated" for r in records) / n, 4),
-                "silent_collapse_rate": round(sum(r["outcome"] == "silent_collapse" for r in records) / n, 4),
-                "tail_loop_rate": round(sum(r["tail_loop_detected"] for r in records) / n, 4),
-                "boxed_rate": round(sum(r["has_boxed"] for r in records) / n, 4),
-                "avg_generated_tokens": round(sum(r["generated_tokens"] for r in records) / n, 1),
-                "avg_final_kv_len": round(sum(r["final_kv_len"] for r in records) / n, 1),
-                "avg_unique_4gram_ratio": round(sum(r["unique_4gram_ratio"] for r in records) / n, 4),
-                "avg_tokens_per_sec": round(sum(r["tokens_per_sec"] for r in records) / n, 2),
-                "avg_peak_mem_mb": round(sum(r["peak_mem_mb"] for r in records) / n, 2),
-            }
-            summary_rows.append(summary)
+            summary = summarize_config_records(
+                cfg_records,
+                run_name=args.run_name,
+                model_name=model_label,
+                device_str=str(device),
+                dtype_str=str(dtype),
+                method=method,
+                target_size=target_size,
+                compression_interval=args.compression_interval,
+            )
             print(
                 f"  --> Summary {label}: acc={summary['accuracy']*100:.1f}%, "
                 f"wrong={summary['wrong_answer_rate']*100:.1f}%, "
@@ -802,41 +1085,30 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 f"trunc={summary['truncated_rate']*100:.1f}%, "
                 f"collapse={summary['silent_collapse_rate']*100:.1f}%, "
                 f"avg_kv={summary['avg_final_kv_len']:.0f}, "
-                f"speed={summary['avg_tokens_per_sec']:.1f} tok/s"
+                f"speed={summary['avg_tokens_per_sec']:.1f} tok/s",
+                flush=True,
             )
 
-    summary_json_path = results_dir / f"{args.run_name}_summary.json"
-    summary_csv_path = results_dir / f"{args.run_name}_summary.csv"
+            # Checkpoint combined summaries after every completed (method, target_size) config
+            write_combined_summaries(
+                records_by_key,
+                configs,
+                summary_json_path=summary_json_path,
+                summary_csv_path=summary_csv_path,
+                metadata=metadata,
+            )
 
-    payload = {
-        "metadata": {
-            "run_name": args.run_name,
-            "model": "tiny-mock" if args.tiny_mock_model else args.model,
-            "device": str(device),
-            "dtype": str(dtype),
-            "attn_implementation": "sdpa",
-            "max_new_tokens": args.max_new_tokens,
-            "do_sample": bool(args.do_sample and args.temperature > 0.0),
-            "temperature": args.temperature if args.do_sample else 0.0,
-            "top_p": args.top_p if args.do_sample else 1.0,
-            "preserve_order": not args.no_preserve_order,
-            "compression_interval": args.compression_interval,
-            "num_samples": len(problems),
-            "seed": args.seed,
-        },
-        "results": summary_rows,
-    }
-    summary_json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    payload = write_combined_summaries(
+        records_by_key,
+        configs,
+        summary_json_path=summary_json_path,
+        summary_csv_path=summary_csv_path,
+        metadata=metadata,
+    )
 
-    if summary_rows:
-        with summary_csv_path.open("w", newline="", encoding="utf-8") as csv_fp:
-            writer = csv.DictWriter(csv_fp, fieldnames=list(summary_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(summary_rows)
-
-    print(f"\n[done] Saved traces  -> {traces_path}")
-    print(f"[done] Saved summary -> {summary_json_path}")
-    print(f"[done] Saved CSV     -> {summary_csv_path}")
+    print(f"\n[done] Saved traces  -> {traces_path}", flush=True)
+    print(f"[done] Saved summary -> {summary_json_path}", flush=True)
+    print(f"[done] Saved CSV     -> {summary_csv_path}", flush=True)
     return payload
 
 
@@ -889,28 +1161,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--top-p", type=float, default=0.95, help="Top-p nucleus sampling threshold (used with --do-sample).")
 
-    # CurDKV / ReasoningCurDKVPress hyperparameters
+    # CurDKV / ReasoningCurDKVPress hyperparameters (None = defer to method preset defaults)
     parser.add_argument("--projection-dim", type=int, default=20, help="CurDKV Gaussian projection rank r.")
     parser.add_argument("--num-sink-tokens", type=int, default=4, help="Initial attention sink tokens.")
-    parser.add_argument("--prompt-anchor-tokens", type=int, default=32, help="Protected prefix tokens in ReasoningCurDKV.")
-    parser.add_argument("--recent-window-size", type=int, default=64, help="Protected tail tokens in ReasoningCurDKV.")
-    parser.add_argument("--score-smoothing", choices=["log", "sqrt", "none"], default="log")
-    parser.add_argument("--value-weight", type=float, default=0.6)
-    parser.add_argument("--key-weight", type=float, default=0.4)
-    parser.add_argument("--recency-decay", type=float, default=0.0005)
+    parser.add_argument(
+        "--prompt-anchor-tokens",
+        type=int,
+        default=None,
+        help="Override protected prefix tokens for ReasoningCurDKV presets.",
+    )
+    parser.add_argument(
+        "--recent-window-size",
+        type=int,
+        default=None,
+        help="Override protected tail tokens for ReasoningCurDKV presets.",
+    )
+    parser.add_argument(
+        "--prompt-anchor-ratio",
+        type=float,
+        default=None,
+        help="Override budget-proportional prefix ratio in [0.0, 1.0] for ReasoningCurDKV presets.",
+    )
+    parser.add_argument(
+        "--recent-window-ratio",
+        type=float,
+        default=None,
+        help="Override budget-proportional tail ratio in [0.0, 1.0] for ReasoningCurDKV presets.",
+    )
+    parser.add_argument("--score-smoothing", choices=["log", "sqrt", "none"], default=None)
+    parser.add_argument("--value-weight", type=float, default=None)
+    parser.add_argument("--key-weight", type=float, default=None)
+    parser.add_argument("--recency-decay", type=float, default=None)
     parser.add_argument(
         "--no-preserve-order",
         action="store_true",
         help="Ablation: disable chronological index sorting in CurDKVPress and ReasoningCurDKVPress.",
     )
 
-    # Hardware & output controls
-    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "mps", "cpu"])
+    # Hardware, checkpointing & output controls
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Target device: auto, cuda, cuda:0, cuda:1, mps, or cpu.",
+    )
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "fp16", "bf16", "fp32"])
     parser.add_argument(
         "--load-in-4bit",
         action="store_true",
-        help="Enable 4-bit bitsandbytes quantization on CUDA only (ignored safely on MPS/CPU).",
+        help="Enable 4-bit bitsandbytes quantization on CUDA only (kept on single GPU unless --multi-gpu is set).",
+    )
+    parser.add_argument(
+        "--multi-gpu",
+        action="store_true",
+        help="Shard model across multiple CUDA GPUs with device_map='auto' (off by default to avoid PCIe overhead for <=3B models).",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from existing results/<run_name>_traces.jsonl, skipping completed (method, target_size, unique_id) pairs.",
     )
     parser.add_argument("--output-dir", type=str, default=str(REPO_ROOT / "results"))
     parser.add_argument("--run-name", type=str, default="math500_probe")

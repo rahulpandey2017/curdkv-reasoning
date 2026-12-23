@@ -1,4 +1,7 @@
 # Core runtime dependencies (no flash-attn; compatible with Mac MPS, Kaggle 2x T4, and Google Colab)
+# Note for Python 3.13+ (e.g. Kaggle): kvpress 0.5.x pins fire<0.7 which imports removed stdlib `pipes`.
+# Do NOT add fire>=0.7.0 here (conflicts with kvpress resolver); instead run `pip install -U "fire>=0.7.0"`
+# as a separate post-install command (handled automatically in notebooks/run_on_cloud.ipynb Cell 2).
 torch>=2.3.0
 transformers>=4.48.0
 kvpress>=0.2.0

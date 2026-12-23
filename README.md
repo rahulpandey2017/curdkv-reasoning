@@ -62,4 +62,23 @@ python experiments/plot_results.py --run-name math500_r1_1p5b
 ```
 
 ### 3. 1-Click Cloud Run (Kaggle 2× T4 / Google Colab)
-Open [`notebooks/run_on_cloud.ipynb`](notebooks/run_on_cloud.ipynb) and run all cells — it auto-detects Kaggle/Colab/Local, installs `kvpress` via `pip` without modifying pre-installed PyTorch, runs `pytest`, executes the Math500 sweep, and renders all diagnostic plots inline.
+Open [`notebooks/run_on_cloud.ipynb`](notebooks/run_on_cloud.ipynb) and run all cells — it auto-detects Kaggle/Colab/Local, installs `kvpress` via `pip` without modifying pre-installed PyTorch (and upgrades `fire>=0.7.0` separately on Python 3.13+), runs `pytest`, executes the Math500 sweep with live unbuffered logs + `--resume` checkpointing, and renders all diagnostic plots inline.
+
+#### Parallel 2× T4 Execution on Kaggle
+Models `<= 3B` stay on a single GPU by default (pass `--multi-gpu` only when sharding larger models). On Kaggle 2× T4, you can run two independent jobs in parallel on `cuda:0` and `cuda:1` — **always use distinct `--run-name` values** so the two jobs do not overwrite each other's `_traces.jsonl` / `_summary.json` files:
+```bash
+python -u experiments/reasoning_probe.py --device cuda:0 --run-name math500_gpu0 --resume \
+  --methods baseline curdkv curdkv_zones_only curdkv_prop_zones --target-sizes 256 512 1024 &
+python -u experiments/reasoning_probe.py --device cuda:1 --run-name math500_gpu1 --resume \
+  --methods reasoning_curdkv reasoning_curdkv_prop streaming_llm knorm --target-sizes 256 512 1024 &
+wait
+```
+
+#### Isolated Ablation Presets
+`experiments/reasoning_probe.py` includes isolated ablation presets (all honoring `--no-preserve-order` and explicit CLI overrides such as `--prompt-anchor-ratio`, `--recent-window-ratio`, `--recency-decay`):
+- `curdkv_stochastic` — VaSE-inspired ablation resampling a fresh Gaussian projection matrix `G_t` on every eviction step (`resample_projection=True`)
+- `curdkv_zones_only` — fixed zones `(32, 64)`, raw `k_lev * v_lev` ranking (`score_smoothing="none"`, `1.0/1.0` weights, `recency_decay=0.0`)
+- `curdkv_log_only` — log smoothing (`0.4/0.6` weights), sinks only (`num_sink_tokens=4`), `recency_decay=0.0`
+- `curdkv_recency_only` — exponential `recency_decay=0.0005` only, sinks only, raw `1.0/1.0` ranking
+- `curdkv_prop_zones` — budget-proportional zones (`prompt_anchor_ratio=0.05`, `recent_window_ratio=0.12`), raw `1.0/1.0` ranking
+- `reasoning_curdkv_prop` — budget-proportional zones `(0.05, 0.12)` + log smoothing + recency decay
