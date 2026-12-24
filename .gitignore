@@ -23,3 +23,5 @@ results/*.json
 results/*.csv
 results/*.png
 results/*.pdf
+results/*.log
+results/kaggle_*/

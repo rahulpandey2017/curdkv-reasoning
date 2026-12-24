@@ -10,7 +10,7 @@ from kvpress import DecodingPress
 from kvpress.utils import compute_n_kept
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
-from src.curdkv_press import CurDKVPress, ReasoningCurDKVPress
+from src.curdkv_press import CurDKVPress, DivCurDKVPress, ProtectedRandomPress, ReasoningCurDKVPress
 
 
 def _make_dummy_module(head_dim: int = 64, layer_idx: int = 0) -> SimpleNamespace:
@@ -324,7 +324,7 @@ def test_reasoning_curdkv_dampens_outlier_spike_vs_vanilla():
 
 
 @pytest.mark.parametrize("device", _available_devices())
-@pytest.mark.parametrize("press_cls", [CurDKVPress, ReasoningCurDKVPress])
+@pytest.mark.parametrize("press_cls", [CurDKVPress, ReasoningCurDKVPress, ProtectedRandomPress, DivCurDKVPress])
 def test_decoding_press_end_to_end_generation_sdpa(device: str, press_cls):
     torch.manual_seed(0)
     config = Qwen2Config(
@@ -341,12 +341,28 @@ def test_decoding_press_end_to_end_generation_sdpa(device: str, press_cls):
 
     if press_cls is CurDKVPress:
         base_press = CurDKVPress(projection_dim=16, num_sink_tokens=4, seed=42)
-    else:
+    elif press_cls is ReasoningCurDKVPress:
         base_press = ReasoningCurDKVPress(
             projection_dim=16,
             num_sink_tokens=4,
             prompt_anchor_tokens=6,
             recent_window_size=6,
+            seed=42,
+        )
+    elif press_cls is ProtectedRandomPress:
+        base_press = ProtectedRandomPress(
+            num_sink_tokens=4,
+            prompt_anchor_tokens=10,
+            preserve_order=True,
+            seed=42,
+        )
+    else:
+        base_press = DivCurDKVPress(
+            projection_dim=16,
+            num_sink_tokens=4,
+            prompt_anchor_ratio=0.1,
+            recent_window_ratio=0.2,
+            redundancy_weight=0.5,
             seed=42,
         )
 
@@ -809,4 +825,249 @@ def test_curdkv_stochastic_projection_resampling_and_rng_isolation():
     assert preset.projection_dim == 20
     assert preset.num_sink_tokens == 4
     assert METHOD_STYLES["curdkv_stochastic"]["label"] == "CurDKV (resampled G_t)"
+
+
+@pytest.mark.parametrize("space", ["key", "value", "kv"])
+@pytest.mark.parametrize("mode", ["future_max", "mean"])
+def test_div_curdkv_penalizes_stale_duplicates_and_preserves_newest(space: str, mode: str):
+    torch.manual_seed(7)
+    bsz, n_kv_heads, seq_len, head_dim = 1, 2, 80, 32
+    keys = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+    values = torch.randn(bsz, n_kv_heads, seq_len, head_dim)
+
+    # Plant an exact duplicate of token 50 at earlier position 20 (both inside middle region)
+    keys[:, :, 20, :] = keys[:, :, 50, :]
+    values[:, :, 20, :] = values[:, :, 50, :]
+
+    module = _make_dummy_module(head_dim=head_dim, layer_idx=0)
+    press = DivCurDKVPress(
+        compression_ratio=0.5,
+        projection_dim=20,
+        num_sink_tokens=4,
+        prompt_anchor_ratio=0.05,
+        recent_window_ratio=0.12,
+        redundancy_weight=0.6,
+        redundancy_space=space,
+        redundancy_mode=mode,
+        resample_projection=False,
+        seed=42,
+    )
+    scores = press.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert scores.shape == (bsz, n_kv_heads, seq_len)
+    assert torch.isfinite(scores).all()
+
+    if mode == "future_max":
+        # Position 20 duplicates future position 50 -> strictly penalized below position 50
+        assert (scores[:, :, 20] < scores[:, :, 50] * 0.7).all()
+
+
+def test_div_curdkv_zero_redundancy_matches_prop_stochastic_and_validation():
+    from experiments.plot_results import METHOD_STYLES
+    from experiments.reasoning_probe import build_press, parse_args
+
+    # Hyperparameter validation
+    with pytest.raises(ValueError):
+        DivCurDKVPress(redundancy_weight=-0.1)
+    with pytest.raises(ValueError):
+        DivCurDKVPress(redundancy_weight=1.0)
+    with pytest.raises(ValueError):
+        DivCurDKVPress(redundancy_space="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        DivCurDKVPress(redundancy_mode="invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        DivCurDKVPress(sim_threshold=-0.01)
+    with pytest.raises(ValueError):
+        DivCurDKVPress(sim_threshold=1.0)
+
+    torch.manual_seed(3)
+    keys = torch.randn(1, 2, 100, 32)
+    values = torch.randn(1, 2, 100, 32)
+    module = _make_dummy_module(head_dim=32, layer_idx=2)
+
+    prop_stoch = build_press("curdkv_prop_stochastic", target_size=64, compression_interval=32, seed=42).base_press
+    div_default = build_press("div_curdkv", target_size=64, compression_interval=32, seed=42).base_press
+    div_zero = build_press(
+        "div_curdkv",
+        target_size=64,
+        compression_interval=32,
+        redundancy_weight=0.0,
+        seed=42,
+    ).base_press
+
+    assert isinstance(prop_stoch, ReasoningCurDKVPress)
+    assert prop_stoch.resample_projection is True
+    assert prop_stoch.preserve_order is True
+    assert prop_stoch.prompt_anchor_ratio == 0.05
+    assert prop_stoch.recent_window_ratio == 0.12
+    assert prop_stoch.score_smoothing == "none"
+    assert prop_stoch.key_weight == 1.0 and prop_stoch.value_weight == 1.0
+    assert prop_stoch.recency_decay == 0.0
+
+    # Verify DivCurDKVPress fixed defaults: unrotated full-dim V space + sim_threshold=0.80
+    assert isinstance(div_default, DivCurDKVPress)
+    assert div_default.redundancy_space == "value"
+    assert div_default.use_projected_redundancy is False
+    assert div_default.sim_threshold == 0.80
+    assert div_default.center_values is False
+    assert div_default.resample_projection is True
+
+    # Orthogonal/low-similarity pairs (< 0.80) receive ZERO penalty in full unrotated V space
+    orth_v = torch.eye(32).repeat(1, 2, 1, 1)  # 32 mutually orthogonal unit vectors
+    orth_k = torch.randn(1, 2, 32, 32)
+    rho_orth = div_default._compute_redundancy(orth_k, orth_v, orth_k[..., :20], orth_v[..., :20])
+    assert torch.allclose(rho_orth, torch.zeros_like(rho_orth))
+
+    # Optional center_values=True runs cleanly and produces finite scores
+    div_centered = DivCurDKVPress(center_values=True, seed=42)
+    s_cent = div_centered.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert torch.isfinite(s_cent).all()
+
+    s_prop = prop_stoch.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    s_div0 = div_zero.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert torch.allclose(s_prop, s_div0, atol=1e-6)
+
+    # Distinct plot styles registered for random_pp, random_prop, and curdkv_prop_stochastic
+    for key in ("random_pp", "random_prop", "curdkv_prop_stochastic"):
+        assert key in METHOD_STYLES
+    assert len({METHOD_STYLES[k]["color"] for k in ("random_pp", "random_prop", "curdkv_prop_stochastic")}) == 3
+
+    # CLI override parsing for div_curdkv
+    args = parse_args(["--redundancy-weight", "0.7", "--redundancy-space", "kv", "--redundancy-mode", "mean"])
+    assert args.redundancy_weight == 0.7
+    assert args.redundancy_space == "kv"
+    assert args.redundancy_mode == "mean"
+
+
+def test_random_pp_multi_round_prompt_protection_rng_isolation_and_clamping(capsys):
+    from experiments.reasoning_probe import build_press
+
+    bsz, n_kv_heads, head_dim = 1, 4, 32
+    prompt_len = 18
+    module = _make_dummy_module(head_dim=head_dim, layer_idx=3)
+
+    dec = build_press("random_pp", target_size=32, compression_interval=16, seed=42)
+    press = dec.base_press
+    assert isinstance(press, ProtectedRandomPress)
+    assert press.preserve_order is True
+    press.set_prompt_length(prompt_len)
+
+    # Build initial cache: prompt (0..17) + 22 generated tokens (18..39), stamped with unique pos IDs
+    total_len = 40
+    keys = torch.ones(bsz, n_kv_heads, total_len, head_dim)
+    values = torch.zeros(bsz, n_kv_heads, total_len, head_dim)
+    values[:, :, :, 0] = torch.arange(total_len, dtype=torch.float32)
+
+    # Global PyTorch RNG state must stay untouched across scoring & multi-round compression
+    global_rng_before = torch.random.get_rng_state().clone()
+
+    # Verify independent per-KV-head random scores (not broadcast across heads)
+    press.compression_ratio = 0.25
+    scores = press.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert scores.shape == (bsz, n_kv_heads, total_len)
+    assert not torch.allclose(scores[0, 0, prompt_len:], scores[0, 1, prompt_len:])
+    assert (scores[:, :, :prompt_len] >= 2.0).all()
+
+    # Simulate 3 consecutive DecodingPress eviction rounds (append 16 new tokens -> compress back to 32)
+    cur_k, cur_v = keys, values
+    next_id = total_len
+    for _ in range(3):
+        press.compression_ratio = dec._find_target_compression_ratio(cur_k.shape[2], 32)
+        cur_k, cur_v = press.compress(module, torch.empty(1, 1, 1), cur_k, cur_v, None, {})
+        assert cur_k.shape[2] == 32
+        for h in range(n_kv_heads):
+            kept_ids = cur_v[0, h, :, 0].to(torch.long).tolist()
+            # Chronological order intact AND exact prompt tokens 0..17 survive every round!
+            assert kept_ids == sorted(kept_ids)
+            assert kept_ids[:prompt_len] == list(range(prompt_len))
+
+        # Verify heads actually evicted different trace tokens (independent per-head eviction)
+        h0_trace = cur_v[0, 0, prompt_len:, 0].to(torch.long).tolist()
+        h1_trace = cur_v[0, 1, prompt_len:, 0].to(torch.long).tolist()
+        assert h0_trace != h1_trace
+
+        # Append 16 newly decoded tokens (deterministic ones so global RNG stays untouched)
+        new_k = torch.ones(bsz, n_kv_heads, 16, head_dim)
+        new_v = torch.zeros(bsz, n_kv_heads, 16, head_dim)
+        new_v[:, :, :, 0] = torch.arange(next_id, next_id + 16, dtype=torch.float32)
+        next_id += 16
+        cur_k = torch.cat([cur_k, new_k], dim=2)
+        cur_v = torch.cat([cur_v, new_v], dim=2)
+
+    assert torch.equal(global_rng_before, torch.random.get_rng_state())
+
+    # prompt_len >= budget safety: clamps anchor cleanly and emits a warning without crashing
+    press.set_prompt_length(60)
+    press.compression_ratio = 0.5  # budget = 24 < prompt_len=60
+    big_k = torch.randn(bsz, n_kv_heads, 48, head_dim)
+    big_v = torch.zeros(bsz, n_kv_heads, 48, head_dim)
+    big_v[:, :, :, 0] = torch.arange(48, dtype=torch.float32)
+    out_k, out_v = press.compress(module, torch.empty(1, 1, 1), big_k, big_v, None, {})
+    assert out_k.shape[2] == 24
+    assert out_v[0, 0, :, 0].to(torch.long).tolist() == list(range(24))
+    captured = capsys.readouterr()
+    assert "clamping protected prefix" in captured.out
+
+
+def test_random_prop_exact_zone_parity_with_curdkv_prop_zones():
+    from experiments.reasoning_probe import build_press
+
+    r_prop = build_press("random_prop", target_size=256, compression_interval=128, seed=42).base_press
+    c_prop = build_press("curdkv_prop_zones", target_size=256, compression_interval=128, seed=42).base_press
+    assert isinstance(r_prop, ProtectedRandomPress)
+    assert r_prop.prompt_anchor_ratio == 0.05
+    assert r_prop.recent_window_ratio == 0.12
+    assert r_prop.preserve_order is True
+
+    # Exact span parity across T=256, T=512, T=1024, and tight budgets
+    for budget in (20, 64, 256, 512, 1024):
+        assert r_prop._resolve_protected_spans(seq_len=1500, budget=budget) == c_prop._resolve_protected_spans(
+            seq_len=1500, budget=budget
+        )
+    assert r_prop._resolve_protected_spans(seq_len=1500, budget=256) == (13, 31)
+    assert r_prop._resolve_protected_spans(seq_len=1500, budget=512) == (26, 61)
+
+    # Verify global RNG untouched & independent per-head random scores in middle region
+    module = _make_dummy_module(head_dim=32, layer_idx=0)
+    keys = torch.randn(1, 3, 384, 32)
+    values = torch.randn(1, 3, 384, 32)
+    r_prop.compression_ratio = 1.0 - (256 / 384)
+    rng_before = torch.random.get_rng_state().clone()
+    scores = r_prop.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+    assert torch.equal(rng_before, torch.random.get_rng_state())
+    assert (scores[:, :, :13] >= 2.0).all()
+    assert (scores[:, :, -31:] >= 2.0).all()
+    assert not torch.allclose(scores[0, 0, 13:-31], scores[0, 1, 13:-31])
+
+
+def test_jsonl_missing_trailing_newline_and_concatenated_recovery(tmp_path):
+    import json
+
+    from experiments.plot_results import load_run_artifacts
+    from experiments.reasoning_probe import ensure_trailing_newline, load_existing_traces
+
+    rec1 = {"method": "baseline", "target_size": 0, "unique_id": "p/1", "outcome": "correct"}
+    rec2 = {"method": "baseline", "target_size": 0, "unique_id": "p/2", "outcome": "wrong_answer"}
+
+    # 1. File without trailing newline gets fixed before append so new writes stay on their own line
+    p_nonl = tmp_path / "run_traces.jsonl"
+    p_nonl.write_text(json.dumps(rec1), encoding="utf-8")  # deliberately NO trailing \n
+    ensure_trailing_newline(p_nonl)
+    with p_nonl.open("a", encoding="utf-8") as fp:
+        fp.write(json.dumps(rec2) + "\n")
+    lines = p_nonl.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0]) == rec1 and json.loads(lines[1]) == rec2
+
+    # 2. Pre-existing concatenated JSON objects on one line are still cleanly recovered by both loaders
+    p_concat = tmp_path / "concat_traces.jsonl"
+    p_concat.write_text(json.dumps(rec1) + json.dumps(rec2) + "\n", encoding="utf-8")
+    (tmp_path / "concat_summary.json").write_text(json.dumps({"metadata": {}, "results": []}), encoding="utf-8")
+
+    dedup = load_existing_traces(p_concat)
+    assert len(dedup) == 2
+    assert dedup[("baseline", 0, "p/1")]["outcome"] == "correct"
+    assert dedup[("baseline", 0, "p/2")]["outcome"] == "wrong_answer"
+
+    _, plot_traces = load_run_artifacts(tmp_path, "concat")
+    assert len(plot_traces) == 2
 

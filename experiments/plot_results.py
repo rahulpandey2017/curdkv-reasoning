@@ -34,8 +34,12 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
     "curdkv_log_only": {"label": "CurDKV + Log Only", "color": "#e76f51", "marker": "X", "ls": "-."},
     "curdkv_recency_only": {"label": "CurDKV + Recency Only", "color": "#b56576", "marker": "h", "ls": ":"},
     "curdkv_prop_zones": {"label": "CurDKV + Prop. Zones", "color": "#118ab2", "marker": "*", "ls": "-"},
+    "curdkv_prop_stochastic": {"label": "CurDKV + Prop. Zones (G_t)", "color": "#06d6a0", "marker": "P", "ls": "-"},
+    "div_curdkv": {"label": "DivCurDKV (Ours)", "color": "#9b5de5", "marker": "D", "ls": "-"},
     "reasoning_curdkv_prop": {"label": "ReasoningCurDKV (Prop.)", "color": "#073b4c", "marker": "d", "ls": "-"},
     "streaming_llm": {"label": "StreamingLLM", "color": "#f77f00", "marker": "^", "ls": "-."},
+    "random_pp": {"label": "Random Attention (Prompt)", "color": "#4ea8de", "marker": "<", "ls": "--"},
+    "random_prop": {"label": "Random + Prop. Zones", "color": "#52b788", "marker": ">", "ls": "-."},
     "knorm": {"label": "KnormPress", "color": "#6a4c93", "marker": "v", "ls": ":"},
     "random": {"label": "RandomPress", "color": "#8d99ae", "marker": "x", "ls": ":"},
 }
@@ -65,11 +69,26 @@ def load_run_artifacts(results_dir: Path, run_name: str) -> tuple[dict[str, Any]
     summary_payload = json.loads(summary_path.read_text(encoding="utf-8"))
     traces: list[dict[str, Any]] = []
     if traces_path.exists():
+        decoder = json.JSONDecoder()
         with traces_path.open("r", encoding="utf-8") as fp:
-            for line in fp:
-                line = line.strip()
-                if line:
-                    traces.append(json.loads(line))
+            for raw_line in fp:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                pos = 0
+                length = len(line)
+                while pos < length:
+                    while pos < length and line[pos].isspace():
+                        pos += 1
+                    if pos >= length:
+                        break
+                    try:
+                        obj, end = decoder.raw_decode(line, pos)
+                    except json.JSONDecodeError:
+                        break
+                    pos = end
+                    if isinstance(obj, dict):
+                        traces.append(obj)
     return summary_payload, traces
 
 

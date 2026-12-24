@@ -49,7 +49,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.curdkv_press import CurDKVPress, ReasoningCurDKVPress  # noqa: E402
+from src.curdkv_press import (  # noqa: E402
+    CurDKVPress,
+    DivCurDKVPress,
+    ProtectedRandomPress,
+    ReasoningCurDKVPress,
+)
 
 try:
     import sympy
@@ -238,6 +243,17 @@ REASONING_CURDKV_PRESETS: dict[str, dict[str, Any]] = {
         "value_weight": 1.0,
         "recency_decay": 0.0,
     },
+    "curdkv_prop_stochastic": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": 0.05,
+        "recent_window_ratio": 0.12,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0,
+        "resample_projection": True,
+    },
     "reasoning_curdkv_prop": {
         "prompt_anchor_tokens": 0,
         "recent_window_size": 0,
@@ -247,6 +263,23 @@ REASONING_CURDKV_PRESETS: dict[str, dict[str, Any]] = {
         "key_weight": 0.4,
         "value_weight": 0.6,
         "recency_decay": 0.0005,
+    },
+    "div_curdkv": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": 0.05,
+        "recent_window_ratio": 0.12,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0,
+        "resample_projection": True,
+        "redundancy_weight": 0.5,
+        "redundancy_space": "value",
+        "redundancy_mode": "future_max",
+        "use_projected_redundancy": False,
+        "sim_threshold": 0.80,
+        "center_values": False,
     },
 }
 
@@ -267,6 +300,9 @@ def build_press(
     value_weight: float | None = None,
     key_weight: float | None = None,
     recency_decay: float | None = None,
+    redundancy_weight: float | None = None,
+    redundancy_space: str | None = None,
+    redundancy_mode: str | None = None,
     preserve_order: bool = True,
     seed: int = 42,
 ):
@@ -322,17 +358,79 @@ def build_press(
         if recency_decay is not None:
             cfg["recency_decay"] = recency_decay
 
-        base = ReasoningCurDKVPress(
-            projection_dim=projection_dim,
+        if name == "div_curdkv":
+            if redundancy_weight is not None:
+                cfg["redundancy_weight"] = redundancy_weight
+            if redundancy_space is not None:
+                cfg["redundancy_space"] = redundancy_space
+            if redundancy_mode is not None:
+                cfg["redundancy_mode"] = redundancy_mode
+            base = DivCurDKVPress(
+                projection_dim=projection_dim,
+                num_sink_tokens=num_sink_tokens,
+                prompt_anchor_tokens=cfg["prompt_anchor_tokens"],
+                recent_window_size=cfg["recent_window_size"],
+                prompt_anchor_ratio=cfg["prompt_anchor_ratio"],
+                recent_window_ratio=cfg["recent_window_ratio"],
+                score_smoothing=cfg["score_smoothing"],  # type: ignore[arg-type]
+                value_weight=cfg["value_weight"],
+                key_weight=cfg["key_weight"],
+                recency_decay=cfg["recency_decay"],
+                preserve_order=preserve_order,
+                resample_projection=bool(cfg.get("resample_projection", True)),
+                redundancy_weight=cfg["redundancy_weight"],
+                redundancy_space=cfg["redundancy_space"],  # type: ignore[arg-type]
+                redundancy_mode=cfg["redundancy_mode"],  # type: ignore[arg-type]
+                use_projected_redundancy=bool(cfg.get("use_projected_redundancy", False)),
+                sim_threshold=float(cfg.get("sim_threshold", 0.80)),
+                center_values=bool(cfg.get("center_values", False)),
+                seed=seed,
+            )
+        else:
+            base = ReasoningCurDKVPress(
+                projection_dim=projection_dim,
+                num_sink_tokens=num_sink_tokens,
+                prompt_anchor_tokens=cfg["prompt_anchor_tokens"],
+                recent_window_size=cfg["recent_window_size"],
+                prompt_anchor_ratio=cfg["prompt_anchor_ratio"],
+                recent_window_ratio=cfg["recent_window_ratio"],
+                score_smoothing=cfg["score_smoothing"],  # type: ignore[arg-type]
+                value_weight=cfg["value_weight"],
+                key_weight=cfg["key_weight"],
+                recency_decay=cfg["recency_decay"],
+                preserve_order=preserve_order,
+                resample_projection=bool(cfg.get("resample_projection", False)),
+                seed=seed,
+            )
+    elif name == "random_pp":
+        # Random Attention (arXiv:2609.03430): protect full prompt (set dynamically per problem)
+        # and evict generated trace tokens uniformly at random per KV head.
+        base = ProtectedRandomPress(
             num_sink_tokens=num_sink_tokens,
-            prompt_anchor_tokens=cfg["prompt_anchor_tokens"],
-            recent_window_size=cfg["recent_window_size"],
-            prompt_anchor_ratio=cfg["prompt_anchor_ratio"],
-            recent_window_ratio=cfg["recent_window_ratio"],
-            score_smoothing=cfg["score_smoothing"],  # type: ignore[arg-type]
-            value_weight=cfg["value_weight"],
-            key_weight=cfg["key_weight"],
-            recency_decay=cfg["recency_decay"],
+            prompt_anchor_tokens=0,
+            recent_window_size=0,
+            prompt_anchor_ratio=None,
+            recent_window_ratio=None,
+            preserve_order=preserve_order,
+            seed=seed,
+        )
+    elif name == "random_prop":
+        # Exact proportional zone parity with curdkv_prop_zones (5% prefix + 12% tail)
+        # + independent per-KV-head uniform random eviction in the middle.
+        p_ratio = 0.05 if prompt_anchor_ratio is None else prompt_anchor_ratio
+        r_ratio = 0.12 if recent_window_ratio is None else recent_window_ratio
+        p_tok = 0 if prompt_anchor_tokens is None else prompt_anchor_tokens
+        r_tok = 0 if recent_window_size is None else recent_window_size
+        if prompt_anchor_tokens is not None and prompt_anchor_ratio is None:
+            p_ratio = None
+        if recent_window_size is not None and recent_window_ratio is None:
+            r_ratio = None
+        base = ProtectedRandomPress(
+            num_sink_tokens=num_sink_tokens,
+            prompt_anchor_tokens=p_tok,
+            recent_window_size=r_tok,
+            prompt_anchor_ratio=p_ratio,
+            recent_window_ratio=r_ratio,
             preserve_order=preserve_order,
             seed=seed,
         )
@@ -344,7 +442,17 @@ def build_press(
         base = RandomPress(seed=seed)
     else:
         valid = ", ".join(
-            ["baseline", "curdkv", "curdkv_stochastic", *REASONING_CURDKV_PRESETS.keys(), "knorm", "streaming_llm", "random"]
+            [
+                "baseline",
+                "curdkv",
+                "curdkv_stochastic",
+                *REASONING_CURDKV_PRESETS.keys(),
+                "random_pp",
+                "random_prop",
+                "knorm",
+                "streaming_llm",
+                "random",
+            ]
         )
         raise ValueError(f"Unknown method={method!r}. Choose from: {valid}.")
 
@@ -743,23 +851,51 @@ def load_model_and_tokenizer(
 
 
 def load_existing_traces(traces_path: Path) -> dict[tuple[str, int, str], dict[str, Any]]:
-    """Load existing JSONL traces, deduplicating by ``(method, target_size, unique_id)`` keeping latest."""
+    """Load existing JSONL traces, deduplicating by ``(method, target_size, unique_id)`` keeping latest.
+
+    Uses ``JSONDecoder.raw_decode`` so concatenated objects on a single line (e.g., if
+    an externally pasted seed file lacked a trailing newline) are recovered cleanly
+    while skipping genuinely corrupted/truncated trailing records.
+    """
     deduped: dict[tuple[str, int, str], dict[str, Any]] = {}
     if not traces_path.exists():
         return deduped
+    decoder = json.JSONDecoder()
     with traces_path.open("r", encoding="utf-8") as fp:
         for line_no, raw_line in enumerate(fp, start=1):
             line = raw_line.strip()
             if not line:
                 continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                print(f"[warn] Ignoring truncated/invalid JSONL line {line_no} in {traces_path}", flush=True)
-                continue
-            key = (str(rec["method"]).lower(), int(rec["target_size"]), str(rec["unique_id"]))
-            deduped[key] = rec
+            pos = 0
+            length = len(line)
+            while pos < length:
+                while pos < length and line[pos].isspace():
+                    pos += 1
+                if pos >= length:
+                    break
+                try:
+                    rec, end = decoder.raw_decode(line, pos)
+                except json.JSONDecodeError:
+                    print(
+                        f"[warn] Ignoring truncated/invalid JSONL segment on line {line_no} in {traces_path}",
+                        flush=True,
+                    )
+                    break
+                pos = end
+                if isinstance(rec, dict) and {"method", "target_size", "unique_id"} <= rec.keys():
+                    key = (str(rec["method"]).lower(), int(rec["target_size"]), str(rec["unique_id"]))
+                    deduped[key] = rec
     return deduped
+
+
+def ensure_trailing_newline(path: Path) -> None:
+    """Guarantee a non-empty file ends with ``\\n`` before appending new JSONL lines."""
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open("rb+") as fp:
+        fp.seek(-1, 2)
+        if fp.read(1) != b"\n":
+            fp.write(b"\n")
 
 
 def summarize_config_records(
@@ -940,6 +1076,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     # Resolve model input device (supports single indexed GPU and multi-GPU device_map="auto")
     input_device = next(model.parameters()).device
     open_mode = "a" if args.resume else "w"
+    if args.resume:
+        ensure_trailing_newline(traces_path)
 
     with traces_path.open(open_mode, encoding="utf-8") as trace_fp:
         for method, target_size in configs:
@@ -964,6 +1102,9 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 value_weight=args.value_weight,
                 key_weight=args.key_weight,
                 recency_decay=args.recency_decay,
+                redundancy_weight=args.redundancy_weight,
+                redundancy_space=args.redundancy_space,
+                redundancy_mode=args.redundancy_mode,
                 preserve_order=(not args.no_preserve_order),
                 seed=args.seed,
             )
@@ -1011,15 +1152,26 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 clear_device_cache(device)
                 if gen_kwargs["do_sample"]:
                     torch.manual_seed(args.seed + idx)
+                is_dynamic_prompt_press = (
+                    method == "random_pp"
+                    and press is not None
+                    and isinstance(press.base_press, ProtectedRandomPress)
+                )
+                if is_dynamic_prompt_press:
+                    press.base_press.set_prompt_length(prompt_len)
                 ctx = press(model) if press is not None else nullcontext()
 
-                with DeviceProfiler(device) as prof:
-                    with torch.no_grad(), ctx:
-                        outputs = model.generate(
-                            input_ids=input_ids,
-                            attention_mask=attention_mask,
-                            **gen_kwargs,
-                        )
+                try:
+                    with DeviceProfiler(device) as prof:
+                        with torch.no_grad(), ctx:
+                            outputs = model.generate(
+                                input_ids=input_ids,
+                                attention_mask=attention_mask,
+                                **gen_kwargs,
+                            )
+                finally:
+                    if is_dynamic_prompt_press:
+                        press.base_press.set_prompt_length(0)
 
                 gen_ids_tensor = outputs.sequences[0, prompt_len:].detach().cpu()
                 gen_ids = gen_ids_tensor.tolist()
@@ -1192,6 +1344,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--value-weight", type=float, default=None)
     parser.add_argument("--key-weight", type=float, default=None)
     parser.add_argument("--recency-decay", type=float, default=None)
+    parser.add_argument(
+        "--redundancy-weight",
+        type=float,
+        default=None,
+        help="Override projected-space redundancy penalty in [0.0, 1.0) for div_curdkv.",
+    )
+    parser.add_argument(
+        "--redundancy-space",
+        choices=["key", "value", "kv"],
+        default=None,
+        help="Override projected representation for div_curdkv redundancy ('key', 'value', 'kv').",
+    )
+    parser.add_argument(
+        "--redundancy-mode",
+        choices=["future_max", "mean"],
+        default=None,
+        help="Override redundancy aggregation mode for div_curdkv ('future_max' or 'mean').",
+    )
     parser.add_argument(
         "--no-preserve-order",
         action="store_true",

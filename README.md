@@ -81,4 +81,8 @@ wait
 - `curdkv_log_only` — log smoothing (`0.4/0.6` weights), sinks only (`num_sink_tokens=4`), `recency_decay=0.0`
 - `curdkv_recency_only` — exponential `recency_decay=0.0005` only, sinks only, raw `1.0/1.0` ranking
 - `curdkv_prop_zones` — budget-proportional zones (`prompt_anchor_ratio=0.05`, `recent_window_ratio=0.12`), raw `1.0/1.0` ranking
+- `curdkv_prop_stochastic` — budget-proportional zones `(0.05, 0.12)` + resampled `G_t` (`resample_projection=True`), raw `1.0/1.0` ranking
+- `random_pp` — *Random Attention* baseline (`arXiv:2609.03430`): full prompt pinned per problem + independent per-KV-head uniform random eviction of generated trace tokens
+- `random_prop` — exact `5% + 12%` proportional zone parity with `curdkv_prop_zones` + per-KV-head uniform random middle eviction
+- `div_curdkv` — redundancy-aware CurDKV (`DivCurDKVPress`: proportional zones + resampled `G_t` + thresholded unrotated-`V` `future_max` cosine redundancy damping)
 - `reasoning_curdkv_prop` — budget-proportional zones `(0.05, 0.12)` + log smoothing + recency decay
