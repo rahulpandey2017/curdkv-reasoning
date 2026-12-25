@@ -254,6 +254,30 @@ REASONING_CURDKV_PRESETS: dict[str, dict[str, Any]] = {
         "recency_decay": 0.0,
         "resample_projection": True,
     },
+    "curdkv_pp": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": None,
+        "recent_window_ratio": None,
+        "pin_full_prompt": True,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0,
+        "resample_projection": False,
+    },
+    "curdkv_pp_stochastic": {
+        "prompt_anchor_tokens": 0,
+        "recent_window_size": 0,
+        "prompt_anchor_ratio": None,
+        "recent_window_ratio": None,
+        "pin_full_prompt": True,
+        "score_smoothing": "none",
+        "key_weight": 1.0,
+        "value_weight": 1.0,
+        "recency_decay": 0.0,
+        "resample_projection": True,
+    },
     "reasoning_curdkv_prop": {
         "prompt_anchor_tokens": 0,
         "recent_window_size": 0,
@@ -394,6 +418,7 @@ def build_press(
                 recent_window_size=cfg["recent_window_size"],
                 prompt_anchor_ratio=cfg["prompt_anchor_ratio"],
                 recent_window_ratio=cfg["recent_window_ratio"],
+                pin_full_prompt=bool(cfg.get("pin_full_prompt", False)),
                 score_smoothing=cfg["score_smoothing"],  # type: ignore[arg-type]
                 value_weight=cfg["value_weight"],
                 key_weight=cfg["key_weight"],
@@ -411,6 +436,7 @@ def build_press(
             recent_window_size=0,
             prompt_anchor_ratio=None,
             recent_window_ratio=None,
+            pin_full_prompt=True,
             preserve_order=preserve_order,
             seed=seed,
         )
@@ -1152,13 +1178,14 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 clear_device_cache(device)
                 if gen_kwargs["do_sample"]:
                     torch.manual_seed(args.seed + idx)
+                target_press = getattr(press, "base_press", press) if press is not None else None
                 is_dynamic_prompt_press = (
-                    method == "random_pp"
-                    and press is not None
-                    and isinstance(press.base_press, ProtectedRandomPress)
+                    target_press is not None
+                    and getattr(target_press, "pin_full_prompt", False)
+                    and hasattr(target_press, "set_prompt_length")
                 )
                 if is_dynamic_prompt_press:
-                    press.base_press.set_prompt_length(prompt_len)
+                    target_press.set_prompt_length(prompt_len)
                 ctx = press(model) if press is not None else nullcontext()
 
                 try:
@@ -1171,7 +1198,7 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                             )
                 finally:
                     if is_dynamic_prompt_press:
-                        press.base_press.set_prompt_length(0)
+                        target_press.set_prompt_length(0)
 
                 gen_ids_tensor = outputs.sequences[0, prompt_len:].detach().cpu()
                 gen_ids = gen_ids_tensor.tolist()

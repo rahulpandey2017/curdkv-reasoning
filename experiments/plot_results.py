@@ -29,6 +29,8 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
     "baseline": {"label": "Baseline (Full KV)", "color": "#2b2d42", "marker": "s", "ls": "--"},
     "curdkv": {"label": "CurDKV (Vanilla)", "color": "#d62828", "marker": "o", "ls": "-"},
     "curdkv_stochastic": {"label": "CurDKV (resampled G_t)", "color": "#ff6b6b", "marker": "p", "ls": "--"},
+    "curdkv_pp": {"label": "CurDKV (Prompt Pinned)", "color": "#c1121f", "marker": "s", "ls": "-"},
+    "curdkv_pp_stochastic": {"label": "CurDKV (Prompt Pinned, G_t)", "color": "#0096c7", "marker": "D", "ls": "--"},
     "reasoning_curdkv": {"label": "ReasoningCurDKV (Ours)", "color": "#0077b6", "marker": "D", "ls": "-"},
     "curdkv_zones_only": {"label": "CurDKV + Zones Only", "color": "#2a9d8f", "marker": "P", "ls": "-"},
     "curdkv_log_only": {"label": "CurDKV + Log Only", "color": "#e76f51", "marker": "X", "ls": "-."},

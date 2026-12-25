@@ -1071,3 +1071,151 @@ def test_jsonl_missing_trailing_newline_and_concatenated_recovery(tmp_path):
     _, plot_traces = load_run_artifacts(tmp_path, "concat")
     assert len(plot_traces) == 2
 
+
+@pytest.mark.parametrize("method_name,expect_resample", [("curdkv_pp", False), ("curdkv_pp_stochastic", True)])
+def test_curdkv_pp_multi_round_retention_clamping_parity_and_rng(method_name: str, expect_resample: bool, capsys):
+    from experiments.plot_results import METHOD_STYLES
+    from experiments.reasoning_probe import build_press
+
+    assert method_name in METHOD_STYLES
+    bsz, n_kv_heads, head_dim = 1, 2, 32
+    prompt_len = 18
+    module = _make_dummy_module(head_dim=head_dim, layer_idx=2)
+
+    dec = build_press(method_name, target_size=32, compression_interval=16, seed=42)
+    press = dec.base_press
+    assert isinstance(press, ReasoningCurDKVPress)
+    assert press.pin_full_prompt is True
+    assert press.recent_window_size == 0
+    assert press.recent_window_ratio is None
+    assert press.prompt_anchor_ratio is None
+    assert press.score_smoothing == "none"
+    assert press.key_weight == 1.0 and press.value_weight == 1.0
+    assert press.recency_decay == 0.0
+    assert press.resample_projection is expect_resample
+    assert press.preserve_order is True
+
+    # Confirm non-pp presets do NOT set pin_full_prompt (won't be overwritten by prompt_len hook)
+    assert build_press("reasoning_curdkv", target_size=32, compression_interval=16).base_press.pin_full_prompt is False
+    assert build_press("curdkv_zones_only", target_size=32, compression_interval=16).base_press.pin_full_prompt is False
+
+    press.set_prompt_length(prompt_len)
+
+    torch.manual_seed(99)
+    total_len = 48
+    keys = torch.randn(bsz, n_kv_heads, total_len, head_dim) + 0.5
+    values = torch.randn(bsz, n_kv_heads, total_len, head_dim) + 0.5
+
+    # Parity check: curdkv_pp must match pure CurDKVPress relative ranking on generated tokens [prompt_len:]
+    if not expect_resample:
+        vanilla = build_press("curdkv", target_size=32, compression_interval=16, seed=42).base_press
+        press.compression_ratio = 0.25
+        s_pp = press.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+        s_van = vanilla.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+        assert (s_pp[:, :, :prompt_len] >= 2.0).all()
+        assert torch.equal(
+            torch.argsort(s_pp[0, 0, prompt_len:]),
+            torch.argsort(s_van[0, 0, prompt_len:]),
+        )
+    else:
+        # curdkv_pp_stochastic must advance G_t across calls without mutating global PyTorch RNG
+        rng_before = torch.random.get_rng_state().clone()
+        press.compression_ratio = 0.25
+        s0 = press.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+        s1 = press.score(module, torch.empty(1, 1, 1), keys, values, None, {})
+        assert not torch.allclose(s0[:, :, prompt_len:], s1[:, :, prompt_len:])
+        assert torch.equal(rng_before, torch.random.get_rng_state())
+
+    # Multi-round retention: stamp tiny position marker in values[..., 0] and run 3 eviction rounds
+    pos_keys = torch.randn(bsz, n_kv_heads, total_len, head_dim) + 2.0
+    pos_vals = torch.randn(bsz, n_kv_heads, total_len, head_dim) + 2.0
+    # Make prompt norms tiny so ONLY full-prompt pinning can save them
+    pos_keys[:, :, :prompt_len, :] = 1e-4
+    pos_vals[:, :, :prompt_len, :] = 1e-4
+    pos_vals[:, :, :, 0] = torch.arange(total_len, dtype=torch.float32) * 1e-6
+
+    cur_k, cur_v = pos_keys, pos_vals
+    next_id = total_len
+    for _ in range(3):
+        press.compression_ratio = dec._find_target_compression_ratio(cur_k.shape[2], 32)
+        cur_k, cur_v = press.compress(module, torch.empty(1, 1, 1), cur_k, cur_v, None, {})
+        assert cur_k.shape[2] == 32
+        kept_ids = torch.round(cur_v[0, 0, :, 0] * 1e6).to(torch.long).tolist()
+        assert kept_ids == sorted(kept_ids)
+        assert kept_ids[:prompt_len] == list(range(prompt_len))
+
+        new_k = torch.randn(bsz, n_kv_heads, 16, head_dim) + 2.0
+        new_v = torch.randn(bsz, n_kv_heads, 16, head_dim) + 2.0
+        new_v[:, :, :, 0] = torch.arange(next_id, next_id + 16, dtype=torch.float32) * 1e-6
+        next_id += 16
+        cur_k = torch.cat([cur_k, new_k], dim=2)
+        cur_v = torch.cat([cur_v, new_v], dim=2)
+
+    # Clamping when prompt_len >= budget: clamps cleanly to budget & emits warning without crashing
+    press.set_prompt_length(60)
+    press.compression_ratio = 0.5  # budget = 24 < prompt_len = 60
+    big_k = torch.ones(bsz, n_kv_heads, 48, head_dim)
+    big_v = torch.zeros(bsz, n_kv_heads, 48, head_dim)
+    big_v[:, :, :, 0] = torch.arange(48, dtype=torch.float32)
+    out_k, out_v = press.compress(module, torch.empty(1, 1, 1), big_k, big_v, None, {})
+    assert out_k.shape[2] == 24
+    assert out_v[0, 0, :, 0].to(torch.long).tolist() == list(range(24))
+    assert "clamping protected prefix" in capsys.readouterr().out
+
+
+def test_reasoning_probe_passes_prompt_len_to_all_pp_methods(tmp_path, monkeypatch):
+    from experiments import reasoning_probe as rp
+
+    seen_calls: list[tuple[str, int]] = []
+    orig_build = rp.build_press
+
+    def spy_build_press(method: str, **kwargs):
+        dec = orig_build(method, **kwargs)
+        if dec is not None and hasattr(dec.base_press, "set_prompt_length"):
+            orig_set = dec.base_press.set_prompt_length
+
+            def wrapped_set(plen: int):
+                seen_calls.append((method, plen))
+                return orig_set(plen)
+
+            dec.base_press.set_prompt_length = wrapped_set
+        return dec
+
+    monkeypatch.setattr(rp, "build_press", spy_build_press)
+
+    args = rp.parse_args(
+        [
+            "--tiny-mock-model",
+            "--device",
+            "cpu",
+            "--methods",
+            "curdkv_pp",
+            "curdkv_pp_stochastic",
+            "random_pp",
+            "curdkv_zones_only",
+            "--target-sizes",
+            "24",
+            "--compression-interval",
+            "8",
+            "--max-new-tokens",
+            "16",
+            "--num-samples",
+            "2",
+            "--output-dir",
+            str(tmp_path),
+            "--run-name",
+            "pp_hook_check",
+        ]
+    )
+    rp.run_benchmark(args)
+
+    # Each of the 3 pp methods gets (prompt_len > 0) before generate and (0) in finally for each of 2 problems
+    for m in ("curdkv_pp", "curdkv_pp_stochastic", "random_pp"):
+        m_calls = [plen for name, plen in seen_calls if name == m]
+        assert len(m_calls) == 4
+        assert m_calls[0] > 0 and m_calls[1] == 0
+        assert m_calls[2] > 0 and m_calls[3] == 0
+
+    # Non-pp fixed-zone preset must NEVER have set_prompt_length triggered by run_benchmark
+    assert [plen for name, plen in seen_calls if name == "curdkv_zones_only"] == []
+

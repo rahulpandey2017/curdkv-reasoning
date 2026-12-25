@@ -407,10 +407,12 @@ class ReasoningCurDKVPress(CurDKVPress):
     recent_window_size: int = 64
     prompt_anchor_ratio: float | None = None
     recent_window_ratio: float | None = None
+    pin_full_prompt: bool = False
     score_smoothing: SmoothingType = "log"
     value_weight: float = 0.6
     key_weight: float = 0.4
     recency_decay: float = 0.0005
+    _warned_clamp: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
@@ -434,8 +436,28 @@ class ReasoningCurDKVPress(CurDKVPress):
         if self.recency_decay < 0:
             raise ValueError(f"recency_decay must be >= 0, got {self.recency_decay}")
 
+    def set_prompt_length(self, prompt_len: int) -> None:
+        """Set dynamic prompt length (for ``curdkv_pp`` / ``curdkv_pp_stochastic``) and reset clamp warning."""
+        self.prompt_anchor_tokens = max(0, int(prompt_len))
+        self._warned_clamp = False
+
     def _resolve_protected_spans(self, seq_len: int, budget: int | None = None) -> tuple[int, int]:
         """Compute safe ``(n_prefix, n_recent)`` protected spans that never exceed ``budget``."""
+        effective_budget = seq_len if budget is None else min(seq_len, max(0, budget))
+        if (
+            self.pin_full_prompt
+            and self.prompt_anchor_ratio is None
+            and self.prompt_anchor_tokens > 0
+            and effective_budget > 0
+            and self.prompt_anchor_tokens >= effective_budget
+        ):
+            if not self._warned_clamp:
+                print(
+                    f"[warn] {self.__class__.__name__} prompt_len={self.prompt_anchor_tokens} >= "
+                    f"budget={effective_budget}; clamping protected prefix to {effective_budget}.",
+                    flush=True,
+                )
+                self._warned_clamp = True
         return resolve_protected_spans(
             seq_len,
             num_sink_tokens=self.num_sink_tokens,
@@ -534,6 +556,7 @@ class ProtectedRandomPress(ScorerPress):
     recent_window_size: int = 0
     prompt_anchor_ratio: float | None = None
     recent_window_ratio: float | None = None
+    pin_full_prompt: bool = False
     preserve_order: bool = True
     seed: int | None = None
     _step_generators: dict[int | None, torch.Generator] = field(
